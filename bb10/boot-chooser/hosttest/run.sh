@@ -1090,6 +1090,29 @@ for SH in $SHELLS; do
 	teardown
 
 	fi
+	if want S51; then
+	echo "== $SH S51: export at the pet: tried at once and again each second, no status first (a status first was too late on a phone)"
+	setup; RESP_CHOICE=android RESP_CHK=false RESP_WAIT=none
+	echo "30 MATCH" > "$S/bide_plan"
+	{ echo "29 UNVERIFIED"; echo "478 MATCH"; } > "$S/export_plan"
+	run_boot $SH
+	check "rehearsal finished" "$T/out" "armed=0: rehearsal finished"
+	eqv "one status (before the wait)" 1 "$(grep -c 'tzwdt-state status' "$S/calls")"
+	eqv "two exports: before the pet, then at it" 2 "$(grep -c 'tzwdt-state export' "$S/calls")"
+	eqv "one wait" 1 "$(grep -c 'waiting .* for the next stock watchdog pet' "$T/out")"
+	check "exported at the pet" "$T/out" "export rc=0 left_s=478 TZWDT RESULT rc=0 EXPORTED token=MATCH"
+	teardown
+	echo "== $SH S51b: no MATCH in the tries at the pet -> status and the next pet, as before"
+	setup; RESP_CHOICE=android RESP_CHK=false RESP_WAIT=none
+	{ echo "30 MATCH"; echo "5 UNVERIFIED"; } > "$S/bide_plan"
+	{ echo "29 UNVERIFIED"; echo "477 UNVERIFIED"; echo "476 UNVERIFIED"; echo "475 UNVERIFIED"; echo "474 UNVERIFIED"; echo "473 UNVERIFIED"; echo "477 MATCH"; } > "$S/export_plan"
+	run_boot $SH
+	check "rehearsal finished" "$T/out" "armed=0: rehearsal finished"
+	check "said why it went to status" "$T/out" "no export at the pet after 6 tries"
+	eqv "seven exports" 7 "$(grep -c 'tzwdt-state export' "$S/calls")"
+	teardown
+
+	fi
 done
 echo "== result PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" = 0 ]

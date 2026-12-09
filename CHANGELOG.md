@@ -175,5 +175,10 @@ are in UTC.
   configuration fragment recorded a wrong tree state.
 - `bb10/loader/make-boot-bundle.sh` printed the command line cut short.
 - The serial watcher reopens a port that stops answering; `serial-cmd.sh` says why none came.
+- The boot chooser exports the TrustZone watchdog state at the pet itself, and tries again each
+  second for a few seconds, instead of asking for the status 2 s after the pet first. On a phone
+  the status came 3 s after the pet, found the shared buffer already reused (token
+  `UNVERIFIED`) and the chooser waited a whole period of 480 s more. `tools/perf` reads both
+  forms of the wait in the chooser's log.
 
 [Unreleased]: https://github.com/meowingwhitey/bb2droid/commits/main

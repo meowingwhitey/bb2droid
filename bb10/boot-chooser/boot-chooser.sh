@@ -1162,6 +1162,8 @@ bide_export() {
 # Wait for the first (or next) stock pet, then export. 0 = BIDES is ready, 1 = stopped (reason in TZ_WHY), 2 = cancelled
 # $1 = next: do not use the current window even if time is left, wait for the next pet (when the launch was deferred because the screen was off)
 PETS=0
+# exports tried at each pet (each takes at least a second: run_tool polls every second)
+PET_TRIES=6
 tz_ready() {
 	TZ_WHY=
 	tz_skip=0; [ "$1" = next ] && tz_skip=1
@@ -1191,10 +1193,24 @@ tz_ready() {
 		tz_skip=0
 		W_WARNED=0
 		att_stage safe:wait-pet
-		say "waiting ${BLEFT} s + 2 s for the next stock watchdog pet"
-		fl_log "Waiting for the TrustZone watchdog pet (about $((BLEFT + 2)) s)"
-		fl_left $((BLEFT + 2))
-		wait_secs $((BLEFT + 2)) 15 || return 2
+		say "waiting ${BLEFT} s for the next stock watchdog pet, then exporting at once"
+		fl_log "Waiting for the TrustZone watchdog pet (about ${BLEFT} s)"
+		fl_left "$BLEFT"
+		wait_secs "$BLEFT" 15 || return 2
+		# At the pet: export at once, and again every second for a few seconds. The pet's token is checked against the buffer
+		# the daemon shares with TrustZone, and the next TrustZone command of anyone reuses that buffer; a status call first was
+		# too late once on a phone (token UNVERIFIED 3 s after the pet), and a whole period of 480 s was lost waiting for the
+		# next one. An export before the pet fails its left_s check, one during it finds the counter moving; both are tried
+		# again. What a failed export left is deleted by bide_export; the status below is the way the loop went before.
+		pw_n=0
+		while [ $pw_n -lt "$PET_TRIES" ]; do
+			fl_step export
+			bide_export && { fl_log "Watchdog state exported at the pet (${XLEFT} s left in the window)"; return 0; }
+			case $XRES in "handoff folder:"*) TZ_WHY=$XRES; return 1 ;; esac
+			pw_n=$((pw_n + 1))
+		done
+		say "no export at the pet after $PET_TRIES tries (last: ${XRES:-none}) -> status"
+		fl_step wait
 	done
 }
 

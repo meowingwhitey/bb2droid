@@ -312,6 +312,25 @@ class ChooserTest(unittest.TestCase):
         self.assertEqual(m['chooser.self_tests_s'], (3.0, 2))
         self.assertEqual(m['chooser.bb10_boot_to_launch_s'], (548.0, 2))
 
+    def test_export_at_the_pet(self):
+        # The chooser exports at the pet itself: the wait ends with the first export, not a status.
+        log = (
+            '2026-12-08 10:00:00 ==== boot-chooser go(ssh) pid=7 boot=Dec_08_09:50:00_2026\n'
+            '2026-12-08 10:00:01 Android path begin: fails 0 -> 1, armed=0\n'
+            '2026-12-08 10:00:02 bide status left_s=30 token=MATCH pets_waited=0\n'
+            '2026-12-08 10:00:03 export rc=1 left_s=29 TZWDT RESULT rc=1 EXPORTED token=UNVERIFIED\n'
+            '2026-12-08 10:00:03 waiting 29 s for the next stock watchdog pet, then exporting at once\n'
+            '2026-12-08 10:00:32 export rc=0 left_s=478 TZWDT RESULT rc=0 EXPORTED token=MATCH\n'
+            '2026-12-08 10:00:38 wake 1: brightness=100 panel reset line=0x00000003\n'
+            '2026-12-08 10:00:42 armed=0: rehearsal finished. handoff-loader handoff would have been called here\n')
+        flows = perf.chooser_parse(log.splitlines(True))
+        self.assertEqual([f.outcome for f in flows], ['rehearsal'])
+        rows, m = perf.chooser_report(flows)
+        steps = [(r[2], r[4]) for r in rows if r[2] != 'outcome']
+        self.assertIn(('watchdog-pet-wait', 29), steps)
+        self.assertEqual([s for s in steps if s[0] == 'export'], [('export', 0), ('export', 0)])
+        self.assertEqual(m['chooser.watchdog_pet_wait_s'], (29.0, 1))
+
     def test_boot_time(self):
         self.assertEqual(str(perf.qnx_boot_time('Mon_Dec__7_01:17:02_2026')), '2026-12-07 01:17:02')
         self.assertIsNone(perf.qnx_boot_time(''))

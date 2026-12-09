@@ -739,12 +739,14 @@ def chooser_parse(lines):
             flow.mark('reserve_first', when)
             flow.marks['reserve_last'] = when
             continue
-        m = re.match(r'waiting (\d+) s \+ 2 s for the next stock watchdog pet', text)
+        # "waiting N s + 2 s for ..." (older choosers) or "waiting N s for ..., then exporting at once".
+        m = re.match(r'waiting (\d+) s (?:\+ 2 s )?for the next stock watchdog pet', text)
         if m:
             flow.marks['pet_wait'] = (when, m.group(1))
             continue
-        # A pet wait ends with the next TrustZone status read (or with an abort, a cancel).
-        if 'pet_wait' in flow.marks and (text.startswith('bide status') or text.startswith('ANDROID-ABORT')):
+        # A pet wait ends with the first export at the pet, the next TrustZone status read (older
+        # choosers, or after the tries at the pet), or an abort or a cancel.
+        if 'pet_wait' in flow.marks and text.startswith(('export rc=', 'bide status', 'ANDROID-ABORT')):
             begin, announced = flow.marks.pop('pet_wait')
             flow.step('watchdog-pet-wait', begin, when, 'announced %s s' % announced)
         if text.startswith('export rc='):
