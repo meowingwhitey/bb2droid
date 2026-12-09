@@ -175,5 +175,6 @@ are in UTC.
   configuration fragment recorded a wrong tree state.
 - `bb10/loader/make-boot-bundle.sh` printed the command line cut short.
 - The serial watcher reopens a port that stops answering; `serial-cmd.sh` says why none came.
+- `tools/host-run/serial-push.sh` checks the copy with `md5sum` where `md5` is missing (Linux).
 
 [Unreleased]: https://github.com/meowingwhitey/bb2droid/commits/main

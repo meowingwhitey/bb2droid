@@ -20,6 +20,6 @@ while [ $i -lt ${#B64} ]; do
 	send "echo -n '$(printf '%s' "$B64" | cut -c$((i + 1))-$((i + 900)))' >> $DST.b64"
 	i=$((i + 900))
 done
-want=$(md5 -q "$F")
+want=$(md5 -q "$F" 2>/dev/null || md5sum "$F" | cut -d" " -f1)  # macOS md5, Linux md5sum
 got=$(BB2DROID_SERIAL_RAW=1 sh "$HERE/serial-cmd.sh" -c "base64 -d $DST.b64 > $DST && rm -f $DST.b64 && md5sum $DST" 60 | awk 'NF==2{print $1}' | tail -n 1)
 [ "$want" = "$got" ] && echo "serial-push OK $DST md5 $got" || { echo "serial-push FAIL want $want got $got"; exit 1; }
