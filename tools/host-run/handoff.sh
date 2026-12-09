@@ -4,7 +4,9 @@
 #
 # Hand over from BB10 to Linux/Android, driven from the host over SSH instead of from the
 # on-phone boot chooser. BB10 must be up with SSH; the screen must be ON at the handoff for
-# the panel to show (the script prints display register 0x00801614; 0x3 means on).
+# the panel to show (display register 0x00801614; 0x3 means on). The wait for the watchdog can
+# take 8 minutes, longer than BB10's screen timeout: when the screen is off at the end, the
+# script asks for a key press, waits 20 s and then stops before anything is started.
 #
 # usage: handoff.sh <Npmem> <Nbide> <Nphys> <atags.json> <work dir> <run id> <log> [initrd]
 #   N*        suffix numbers for this boot's trusted copies (pmem-object.rN …). BB10 forgets its
@@ -26,15 +28,17 @@
 #             zimage_file is NOT used by the bundle maker: pass the kernel you mean here.
 #   ANDROID=1 SD boot: read the card while handing over, and start the watcher when the port shows.
 #   WATCH_T   watcher lifetime in seconds (default 420).
+#   BB2DROID_PANEL_OFF=go  hand over with the screen off (no picture: tests that need no panel).
 #
 # Steps: fresh trusted copies → loader self-tests (prep, info, MMU-off round trips) →
 # preserved-memory reservations → boot bundle → upload → wait until the stock TrustZone
 # watchdog has just been serviced (left_s >= 455) → export its state → bundle check
-# → dry run of the handoff (up to 3 tries) → panel check → PMIC watchdog off → handoff.
+# → dry run of the handoff (up to 3 tries) → panel check (stop if the screen stays off) →
+# PMIC watchdog off → handoff.
 . "$(dirname "$0")/common.sh"
 
 NP=$1; NB=$2; NH=$3; JSON=$4; WORK=$5; EXP=$6; LOG=$7; INITRD=$8
-[ -n "$LOG" ] || { sed -n '5,33p' "$SELF"; exit 2; }
+[ -n "$LOG" ] || { sed -n '5,37p' "$SELF"; exit 2; }
 case $EXP in 0x[0-9a-fA-F]*|[0-9]*) ;; *) echo "run id must be a number (decimal, or hex with 0x): $EXP"; exit 2 ;; esac
 need_ssh
 if [ -z "$BB2DROID_LOADER_CKSUM" ]; then
@@ -81,7 +85,23 @@ for t in 1 2 3; do
 done
 # Without a passed dry run the PMIC watchdog stays on and nothing is started.
 [ "$DRY" = ok ] || { echo "the dry run did not pass; nothing was started"; exit 1; }
-"$RSSH" "cd /var/rootdata/bb2droid; ./physmem-read.r$NH peek 00801614 1 | grep rd; (/proc/boot/watchdog -d 4 &); sleep 1; ./physmem-read.r$NH ssbi 2b1 1 2>&1 | grep 'reg ='" </dev/null
+# The kernel takes the panel over as BB10 left it: with the screen off (BB10's screen timeout
+# during the wait) the panel stays dark after the handoff (issue #7). The handoff has to follow
+# the export while most of the watchdog period is left, so the wait for a key press is short.
+# Nothing has been changed on the phone yet at this point.
+panel() {
+	"$RSSH" "cd /var/rootdata/bb2droid; ./physmem-read.r$NH peek 00801614 1 | grep rd" </dev/null | sed -E 's/.*= *//'
+}
+P=$(panel)
+echo "panel 0x00801614 = $P"
+if [ "$P" != 0x00000003 ] && [ "$BB2DROID_PANEL_OFF" != go ]; then
+	echo "the screen is off: press a key on the phone (waiting 20 s)"
+	i=0
+	while [ $i -lt 10 ] && [ "$P" != 0x00000003 ]; do nap 2; P=$(panel); i=$((i + 1)); done
+	echo "panel 0x00801614 = $P"
+	[ "$P" = 0x00000003 ] || { echo "the screen stayed off; nothing was started (BB2DROID_PANEL_OFF=go hands over anyway)"; exit 1; }
+fi
+"$RSSH" "cd /var/rootdata/bb2droid; (/proc/boot/watchdog -d 4 &); sleep 1; ./physmem-read.r$NH ssbi 2b1 1 2>&1 | grep 'reg ='" </dev/null
 
 if [ -n "$ANDROID" ]; then
 	( "$RSSH" 'cat /dev/emmc/sd0 > /dev/null' </dev/null >/dev/null 2>&1 & )

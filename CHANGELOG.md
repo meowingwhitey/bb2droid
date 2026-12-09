@@ -175,5 +175,8 @@ are in UTC.
   configuration fragment recorded a wrong tree state.
 - `bb10/loader/make-boot-bundle.sh` printed the command line cut short.
 - The serial watcher reopens a port that stops answering; `serial-cmd.sh` says why none came.
+- `tools/host-run/handoff.sh` no longer hands over with the screen off, where the panel stays
+  dark (issue #7): after the dry run it asks for a key press, waits 20 s for the screen and stops
+  before anything is started if it stays off. `BB2DROID_PANEL_OFF=go` hands over anyway.
 
 [Unreleased]: https://github.com/meowingwhitey/bb2droid/commits/main
