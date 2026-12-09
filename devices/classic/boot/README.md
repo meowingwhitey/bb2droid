@@ -285,7 +285,7 @@ lists the conditions and the writes.
 
 | Switch | What it does |
 |---|---|
-| `q20_kbl=auto` | Keyboard backlight: on with a key press or screen-on, off a few seconds later. Accepted: `off`, `auto`, `hal` |
+| `q20_kbl=auto` | Keyboard backlight: on with a key press, a touch on the screen or screen-on, off a few seconds later. Accepted: `off`, `auto`, `hal`. `q20_kbl_touch=off` leaves the touches out |
 | `q20_vib=on` | Vibrator |
 | `q20_sensors=on` | Accelerometer, gyroscope, magnetometer, light and proximity sensors, holster switch. Accepted: `off`, `probe`, `on` |
 | `q20_batt=on,rt` | Battery gauge and charger status (read-only), with a shutdown request when the cell stays below its low-voltage limit; `rt` adds the charger's live status |

@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenzo Giannoccaro <93546162+giannoccarol@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 00:03:02 +0100
+Subject: [PATCH] ARM: msm: Q20: a touch report lights the keyboard like a key
+
+In q20_kbl=auto the light under the keys comes on with a key and with
+the screen, so after a tap into a text field the keys are dark until the
+first key press.  A touch report now counts as a key for the light, at
+most twice a second, so the keys are lit while the screen is used.
+
+The touch work calls the light after releasing q20_touch_lock and takes
+q20_kbd_lock only there; no holder of q20_kbd_lock waits for the touch
+work.  q20_kbl_touch=off leaves touch out, and the kbl attribute shows
+the switch and the count of touch kicks.  Not run on a phone.
+---
+ arch/arm/mach-msm/board-q20-input.c | 48 +++++++++++++++++++++++++++--
+ 1 file changed, 45 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm/mach-msm/board-q20-input.c b/arch/arm/mach-msm/board-q20-input.c
+index d37034cd..1cc51441 100644
+--- a/arch/arm/mach-msm/board-q20-input.c
++++ b/arch/arm/mach-msm/board-q20-input.c
+@@ -508,6 +508,7 @@ static DECLARE_DELAYED_WORK(q20_kbd_work, q20_kbd_work_fn);
+ /* the keyboard's light (section 5) */
+ static void q20_kbl_activity(void);
+ static void q20_kbl_screen(bool on);
++static void q20_kbl_touch(void);
+ 
+ /* The slot of a key of row 5 of the matrix, or -1. */
+ static int q20_sp_slot(int row, int col)
+@@ -2090,6 +2091,7 @@ static bool q20_touch_service(void)
+ 	int n = (q20_touch_nsrc + 7) / 8, loops, rc = 0;
+ 	struct q20_rmi_fn *f = q20_touch_f12.present ? &q20_touch_f12 :
+ 						       &q20_touch_f11;
++	unsigned long reports = q20_touch_reports;
+ 
+ 	mutex_lock(&q20_touch_lock);
+ 	for (loops = 0; loops < 8 && !q20_in_gpio_level(Q20_TOUCH_ATTN);
+@@ -2131,6 +2133,8 @@ static bool q20_touch_service(void)
+ 		q20_touch_fail_run = 0;
+ 	}
+ 	mutex_unlock(&q20_touch_lock);
++	if (q20_touch_reports != reports)
++		q20_kbl_touch();
+ 	if (rc)
+ 		msleep(20);	/* a level interrupt would spin otherwise */
+ 	return !q20_touch_dead;
+@@ -3105,7 +3109,10 @@ static void __init q20_bl_init(void)
+  *
+  *   auto  on with a key and when the screen comes on, off q20_kbl_secs
+  *         seconds (default 5) after the last key, off at once with the
+- *         screen (the screen is the lcd-backlight level of section 4)
++ *         screen (the screen is the lcd-backlight level of section 4).
++ *         A touch report counts as a key, at most twice a second, so the
++ *         keys are lit before typing starts; q20_kbl_touch=off leaves
++ *         touch out
+  *   hal   only /sys/class/leds/keyboard-backlight sets it
+  *
+  * /sys/devices/platform/q20-keypad/kbl exists whenever the keypad does,
+@@ -3137,6 +3144,8 @@ enum { Q20_KBL_OFF, Q20_KBL_AUTO, Q20_KBL_HAL };
+ static int q20_kbl_mode = Q20_KBL_OFF;
+ static bool q20_kbl_cold_ok = true;	/* false with q20_kbl=<mode>,warm */
+ static int q20_kbl_secs = 5;
++static bool q20_kbl_touch_on = true;	/* q20_kbl_touch=off */
++static unsigned long q20_kbl_touch_next, q20_kbl_touches;
+ static bool q20_kbl_ready, q20_kbl_screen_on = true;
+ static bool q20_kbl_block_on, q20_kbl_found_valid, q20_kbl_led_done;
+ static const char *q20_kbl_why = "q20_kbl=off";
+@@ -3186,6 +3195,20 @@ static int __init q20_kbl_secs_setup(char *p)
+ }
+ early_param("q20_kbl_secs", q20_kbl_secs_setup);
+ 
++static int __init q20_kbl_touch_setup(char *p)
++{
++	if (!p)
++		return -EINVAL;
++	if (!strcmp(p, "on"))
++		q20_kbl_touch_on = true;
++	else if (!strcmp(p, "off"))
++		q20_kbl_touch_on = false;
++	else
++		return -EINVAL;
++	return 0;
++}
++early_param("q20_kbl_touch", q20_kbl_touch_setup);
++
+ /* One register (q20_kbd_lock held). */
+ static int q20_kbl_rd(u16 addr, u8 *v)
+ {
+@@ -3345,6 +3368,24 @@ static void q20_kbl_activity(void)
+ 	}
+ }
+ 
++/*
++ * The touch screen reported (the touch work, on the input work queue, with
++ * q20_touch_lock released): the same as a key, at most twice a second.  Only
++ * this function takes q20_kbd_lock on the touch side, and no holder of
++ * q20_kbd_lock waits for the touch work, so the order cannot deadlock.
++ */
++static void q20_kbl_touch(void)
++{
++	if (!q20_kbl_touch_on || q20_kbl_mode != Q20_KBL_AUTO ||
++	    time_before(jiffies, q20_kbl_touch_next))
++		return;
++	q20_kbl_touch_next = jiffies + HZ / 2;
++	q20_kbl_touches++;
++	mutex_lock(&q20_kbd_lock);
++	q20_kbl_activity();
++	mutex_unlock(&q20_kbd_lock);
++}
++
+ /* The screen's backlight went to 0 or came back (input work queue). */
+ static void q20_kbl_screen(bool on)
+ {
+@@ -3460,11 +3501,12 @@ static ssize_t q20_kbl_show(struct device *dev, struct device_attribute *attr,
+ {
+ 	const u8 *r = q20_kbl_found_reg;
+ 
+-	return sprintf(buf, "%s%s secs=%d level=%d now %d screen %d block %s, as found 0x278-0x27F %02x %02x %02x %02x %02x %02x %02x %02x%s pwm %02x %02x %02x, full %02x %02x %02x, writes %lu errors %lu cold %u%s%s\n",
++	return sprintf(buf, "%s%s secs=%d touch=%s (%lu) level=%d now %d screen %d block %s, as found 0x278-0x27F %02x %02x %02x %02x %02x %02x %02x %02x%s pwm %02x %02x %02x, full %02x %02x %02x, writes %lu errors %lu cold %u%s%s\n",
+ 		       q20_kbl_mode == Q20_KBL_AUTO ? "auto" :
+ 		       q20_kbl_mode == Q20_KBL_HAL ? "hal" : "off",
+ 		       q20_kbl_cold_ok ? "" : ",warm",
+-		       q20_kbl_secs, q20_kbl_level, q20_kbl_now,
++		       q20_kbl_secs, q20_kbl_touch_on ? "on" : "off",
++		       q20_kbl_touches, q20_kbl_level, q20_kbl_now,
+ 		       q20_kbl_screen_on, q20_kbl_block_on ? "on" : "off",
+ 		       r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7],
+ 		       q20_kbl_found_valid ? "," : " (not read),",
