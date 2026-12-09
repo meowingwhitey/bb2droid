@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenzo Giannoccaro <93546162+giannoccarol@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 19:38:50 +0100
+Subject: [PATCH] usb: gadget: android: FunctionFS callbacks while adb is not
+ in the list
+
+functionfs_ready_callback() and functionfs_closed_callback() take the
+mutex of ffs_function.android_dev, which is set only while "ffs" (adb
+through FunctionFS) is in the function list and is NULL otherwise.
+
+Both cases can be reached.  When "USB debugging" is switched on,
+AdbService starts adbd at once (ctl.start) while UsbDeviceManager is
+still switching sys.usb.config from "mtp" to "mtp,adb": if adbd writes
+its descriptors first, the ready callback dereferences NULL.  When it is
+switched off, init stops adbd and the rules write the new function list
+right after; if adbd closes its endpoints after that write, the closed
+callback dereferences NULL.  Android sets panic_on_oops, so either one
+restarts the phone.
+
+The ready callback now refuses with -ENODEV while adb is not in the
+list; adbd's FunctionFS setup (usb_ffs.cpp) tries again every second and
+succeeds once the list has it.  The closed callback skips the lock and
+android_disable() without a device: the list can only be rewritten with
+the gadget disabled, which has already cleared config->enabled.  The
+FunctionFS unbind still runs.  adb_ready_callback() of the older f_adb
+function, further down in the same file, already checks for a missing
+device in the same way.
+
+On a phone in the ACM shell mode (androidboot.q20.usb=acm, adb never in
+the function list) and on a kernel without this change, switching on
+USB debugging restarted the phone into BB10; no log of the cause was
+kept.  The change itself was not run on a phone.
+---
+ drivers/usb/gadget/android.c | 23 ++++++++++++++++++++---
+ 1 file changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/usb/gadget/android.c b/drivers/usb/gadget/android.c
+index 8cb6dc73..a7283fca 100644
+--- a/drivers/usb/gadget/android.c
++++ b/drivers/usb/gadget/android.c
+@@ -489,6 +489,15 @@ static int functionfs_ready_callback(struct ffs_data *ffs)
+ 	struct functionfs_config *config = ffs_function.config;
+ 	int ret = 0;
+ 
++	/*
++	 * android_dev is set only while "ffs" (adb) is in the function
++	 * list.  adbd may write its descriptors before that, for example
++	 * when it is started as "USB debugging" is switched on: refuse
++	 * then, and adbd tries again a second later.
++	 */
++	if (!dev)
++		return -ENODEV;
++
+ 	mutex_lock(&dev->mutex);
+ 
+ 	ret = functionfs_bind(ffs, dev->cdev);
+@@ -511,9 +520,16 @@ static void functionfs_closed_callback(struct ffs_data *ffs)
+ 	struct android_dev *dev = ffs_function.android_dev;
+ 	struct functionfs_config *config = ffs_function.config;
+ 
+-	mutex_lock(&dev->mutex);
++	/*
++	 * dev is NULL when the function list was rewritten without "ffs"
++	 * before adbd closed its endpoints.  The gadget was disabled for
++	 * that rewrite (functions_store needs it), which also cleared
++	 * config->enabled, so there is nothing to disable here.
++	 */
++	if (dev)
++		mutex_lock(&dev->mutex);
+ 
+-	if (config->enabled)
++	if (config->enabled && dev)
+ 		android_disable(dev);
+ 
+ 	config->opened = false;
+@@ -521,7 +537,8 @@ static void functionfs_closed_callback(struct ffs_data *ffs)
+ 
+ 	functionfs_unbind(ffs);
+ 
+-	mutex_unlock(&dev->mutex);
++	if (dev)
++		mutex_unlock(&dev->mutex);
+ }
+ 
+ static void *functionfs_acquire_dev_callback(const char *dev_name)

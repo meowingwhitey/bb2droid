@@ -199,5 +199,8 @@ are in UTC.
   configuration fragment recorded a wrong tree state.
 - `bb10/loader/make-boot-bundle.sh` printed the command line cut short.
 - The serial watcher reopens a port that stops answering; `serial-cmd.sh` says why none came.
+- Switching USB debugging on or off could make the android gadget's FunctionFS callbacks
+  dereference a NULL device while adb was not in the function list, and Android's
+  `panic_on_oops` would restart the phone (patch 0116). Not yet run on a phone.
 
 [Unreleased]: https://github.com/meowingwhitey/bb2droid/commits/main
