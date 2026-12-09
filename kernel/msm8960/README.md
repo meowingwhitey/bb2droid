@@ -89,6 +89,11 @@ goes off by itself, `echo off` at once. Its pin is not known yet, so it is a par
 through the codec since boot (the digital path ran with the amplifier off) and unless the pin
 is a GPIO output as BB10 left it; it writes only the pin's output value.
 
+Through the copy callback (`read`/`write` on the PCM device, not `mmap`) the card moves every
+frame a call asks for, from as many DSP buffers as that needs: playback since patch 0090,
+capture since patch 0116. A capture buffer goes back to the DSP only once all of its data was
+read; a partly read one is kept for the next call.
+
 ### WFI in the idle loop (test configuration, not run on a phone yet)
 
 Every configuration has `CONFIG_Q20_NO_WFI`: the idle loop spins, so both cores stay busy at the

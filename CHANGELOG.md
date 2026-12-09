@@ -199,5 +199,10 @@ are in UTC.
   configuration fragment recorded a wrong tree state.
 - `bb10/loader/make-boot-bundle.sh` printed the command line cut short.
 - The serial watcher reopens a port that stops answering; `serial-cmd.sh` says why none came.
+- Microphone capture through the copy callback: a read of more or less than one period got
+  one DSP buffer at most while ALSA counted every frame as read, and a short read handed the
+  rest of a buffer back to the DSP unread. The copy now fills every frame it is asked for, in
+  order, and returns an error when no buffer comes within 5 s (patch 0116, test configuration).
+  Not yet run on a phone with this series.
 
 [Unreleased]: https://github.com/meowingwhitey/bb2droid/commits/main

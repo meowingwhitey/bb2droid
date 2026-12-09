@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenzo Giannoccaro <93546162+giannoccarol@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 19:36:33 +0100
+Subject: [PATCH] ASoC: msm: qdsp6: Q20: capture copy takes every frame it is
+ asked for
+
+The capture side of msm-pcm-q6 has the fault the playback copy had
+before patch 0090.  msm_pcm_capture_copy() copies at most one DSP buffer
+per call and returns success, so ALSA counts every frame it asked for as
+read while only one period arrived; and a read smaller than a buffer
+hands the buffer back to the DSP with the rest of its data unread.  Only
+reads of exactly one period come out right.  audio-tone record reads one
+period at a time for that reason; tinycap and other readers do not.
+
+For the Classic's card (CONFIG_Q20_AUDIO_PLAY), on the copy path only:
+ - the copy callback fills every frame it is asked for, from as many DSP
+   buffers as that needs, in the order the DSP filled them;
+ - each buffer is read from the length and offset of its read-done,
+   kept within the buffer;
+ - a buffer goes back to the DSP (q6asm_read) only once all of its data
+   was copied out; a partly read one is carried over to the next call;
+ - a copy that gets no buffer within 5 s returns an error instead of
+   pretending success.
+
+The pointer still moves by one period per read-done and the mmap path
+is unchanged.  Without the option the file is unchanged.  With the same
+audio patches on an Android 11 build, recording through the CAF HAL
+works with this change; this series itself was not run on a phone.
+---
+ sound/soc/msm/msm-pcm-q6.c | 84 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 84 insertions(+)
+
+diff --git a/sound/soc/msm/msm-pcm-q6.c b/sound/soc/msm/msm-pcm-q6.c
+index 39ce0ffa..b2ecad5b 100644
+--- a/sound/soc/msm/msm-pcm-q6.c
++++ b/sound/soc/msm/msm-pcm-q6.c
+@@ -74,6 +74,17 @@ struct snd_msm {
+  *  - between the start trigger and the RUN acknowledgement a copy waits,
+  *    so the buffers reach the DSP in the order they were filled.
+  * The mmap path is unchanged (whole periods).
++ *
++ * Capture through the copy callback has the same fault the other way: the
++ * base driver copied at most one DSP buffer per call and dropped the rest
++ * while ALSA counted the frames as read, and a read smaller than a buffer
++ * gave the buffer back to the DSP with its remainder unread.  So only
++ * reads of exactly one period came out right.  Here the copy callback
++ * fills every frame it is asked for, from as many DSP buffers as that
++ * needs, in order; a buffer goes back to the DSP (q6asm_read) only once
++ * all the data it holds was copied out, and a partly read buffer is
++ * carried over to the next call (q20_pcm.cap).  The pointer and the
++ * buffers' turn-over are unchanged (one period per read-done).
+  */
+ #define Q20_PCM 1
+ struct q20_pcm {
+@@ -86,6 +97,9 @@ struct q20_pcm {
+ 	u32 open_size;
+ 	u32 open_fill;
+ 	atomic_t starting;		/* start trigger sent, RUN not acknowledged */
++	char *cap;			/* capture: next byte to copy out of the DSP buffer cap_idx */
++	u32 cap_left;			/* capture: bytes of that buffer not yet copied */
++	u32 cap_idx;
+ };
+ #define q20_pcm(prtd) container_of(prtd, struct q20_pcm, a)
+ #else
+@@ -728,6 +742,7 @@ static int msm_pcm_playback_close(struct snd_pcm_substream *substream)
+ 	return 0;
+ }
+ 
++#if !Q20_PCM
+ static int msm_pcm_capture_copy(struct snd_pcm_substream *substream,
+ 		 int channel, snd_pcm_uframes_t hwoff, void __user *buf,
+ 						 snd_pcm_uframes_t frames)
+@@ -801,6 +816,71 @@ static int msm_pcm_capture_copy(struct snd_pcm_substream *substream,
+ fail:
+ 	return ret;
+ }
++#endif
++
++#if Q20_PCM
++/*
++ * The capture copy callback for this card (see the top): every frame asked
++ * for, from as many DSP buffers as needed; a buffer is handed back to the
++ * DSP only when everything it holds was copied out.
++ */
++static noinline int q20_pcm_capture_copy(struct snd_pcm_substream *substream,
++					 void __user *buf,
++					 snd_pcm_uframes_t frames)
++{
++	struct snd_pcm_runtime *runtime = substream->runtime;
++	struct msm_audio *prtd = runtime->private_data;
++	struct q20_pcm *q = q20_pcm(prtd);
++	char __user *dst = buf;
++	int fbytes = frames_to_bytes(runtime, frames);
++	uint32_t idx = 0, size = 0, offset, len;
++	char *data;
++	int xfer;
++
++	while (fbytes > 0) {
++		if (!q->cap) {
++			if (!wait_event_timeout(the_locks.read_wait,
++						atomic_read(&prtd->in_count), 5 * HZ)) {
++				pr_err("%s: no buffer from the DSP in 5 s\n", __func__);
++				return -EIO;
++			}
++			data = q6asm_is_cpu_buf_avail(OUT, prtd->audio_client, &size, &idx);
++			if (!data || idx >= CAPTURE_MAX_NUM_PERIODS) {
++				pr_err("%s: no filled DSP buffer (index %u)\n", __func__, idx);
++				return -EIO;
++			}
++			/* What the DSP wrote: its length and offset from the read-done. */
++			len = in_frame_info[idx][0];
++			offset = in_frame_info[idx][1];
++			if (offset > size)
++				offset = size;
++			if (!len || len > size - offset)
++				len = size - offset;
++			q->cap = data + offset;
++			q->cap_left = len;
++			q->cap_idx = idx;
++		}
++		xfer = min_t(int, fbytes, q->cap_left);
++		if (xfer && copy_to_user(dst, q->cap, xfer))
++			return -EFAULT;
++		dst += xfer;
++		fbytes -= xfer;
++		q->cap += xfer;
++		q->cap_left -= xfer;
++		if (q->cap_left)
++			continue;
++		/* Copied out: the buffer goes back to the DSP for the next read. */
++		memset(&in_frame_info[q->cap_idx], 0, sizeof(uint32_t) * 2);
++		q->cap = NULL;
++		atomic_dec(&prtd->in_count);
++		if (q6asm_read(prtd->audio_client) < 0) {
++			pr_err("%s: q6asm read failed\n", __func__);
++			return -EFAULT;
++		}
++	}
++	return 0;
++}
++#endif
+ 
+ static int msm_pcm_capture_close(struct snd_pcm_substream *substream)
+ {
+@@ -837,7 +917,11 @@ static int msm_pcm_copy(struct snd_pcm_substream *substream, int a,
+ 		ret = msm_pcm_playback_copy(substream, a, hwoff, buf, frames);
+ #endif
+ 	else if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
++#if Q20_PCM
++		ret = q20_pcm_capture_copy(substream, buf, frames);
++#else
+ 		ret = msm_pcm_capture_copy(substream, a, hwoff, buf, frames);
++#endif
+ 	return ret;
+ }
+ 

@@ -101,7 +101,8 @@ it does not try again on that device.
 
 It then prepares the stream, opens the output file (with `-o`), starts the stream with an
 explicit `START` and reads one period per `READI_FRAMES` call: the DSP's driver copies capture
-data one period at a time and is known to mishandle larger requests. A read that returns less
+data one period at a time and mishandled other sizes before kernel patch 0116, so reading one
+period also works on older kernels. A read that returns less
 than it asked for is followed by one for the rest of that period (counted as `short_reads`).
 When no period is ready (`EAGAIN`) it sleeps 5 ms. It reads whole periods and keeps the first
 rate × ms / 1000 frames. When it has them, or at an error, it prints the stream state, stops the
