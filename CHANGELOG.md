@@ -148,6 +148,14 @@ are in UTC.
   script, release assembly and start-up code tests; `kernel-build` also builds
   `q20_android_defconfig` without the GPU microcode (`kernel/msm8960/no-gpu-firmware.config`)
   and runs `check-android-config.py` and the second core's entry test on it.
+- Kernel patches 0116-0118: the eMMC on SDCC1 behind a write fence (`CONFIG_Q20_EMMC`, in both
+  Android configurations, off unless `q20_emmc=on` or `rw` is on the command line), for an
+  installation on the internal storage with the images as files in BB10's data partition. Reads
+  and card set-up pass; writes pass only inside that partition and inside a sealed allow table
+  (`/proc/q20_emmc`); boot areas, RPMB, erase and
+  write protection are refused before the controller. `check-image.py` accepts SDCC1 only with
+  the fence in the image, and `make-atags.py` knows `q20_emmc`. The eMMC layout it relies on is
+  in `docs/research/emmc.md`.
 
 ### Changed
 

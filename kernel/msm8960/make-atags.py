@@ -401,6 +401,7 @@ SWITCH_OPTIONS = {
     'q20_wifi': (('Q20_WIFI',), ('off',)),
     'q20_wlan_irq': (('Q20_WIFI',), ()),
     'q20_sd': (('Q20_SD',), ('off',)),
+    'q20_emmc': (('Q20_EMMC',), ('off',)),
     'q20_sd_dma': (('Q20_SD',), ('off',)),
     'q20_sd_hz': (('Q20_SD',), ()),
     'q20_fb': (('Q20_FB',), ('off',)),
@@ -568,6 +569,8 @@ def check(blob, opt):
             errs.append('q20_tz must be pet or off: %s' % w)
         if w.startswith('q20_sd=') and w.split('=', 1)[1] not in ('on', 'off', 'debug', 'rw', 'rw-debug'):
             errs.append('q20_sd must be one of on, off, debug, rw, rw-debug: %s' % w)
+        if w.startswith('q20_emmc=') and w.split('=', 1)[1] not in ('on', 'off', 'rw'):
+            errs.append('q20_emmc must be one of on, off, rw: %s' % w)
         # board-q20-display.c: off, manual, snap, takeover, reinit, or step names joined with +.
         # The step logo draws the handoff picture. takeover and reinit draw it; takeover,bars and
         # reinit,bars draw the colour bars instead.
@@ -1268,6 +1271,8 @@ def cmd_selftest(_args):
     ok(errs_of(b, 'q20_park=zz', **tz), 'non-numeric q20_park')
     ok(errs_of(b, 'q20_tz=on'), 'bad q20_tz')
     ok(errs_of(b, 'q20_sd=1'), 'bad q20_sd')
+    ok(errs_of(b, 'q20_emmc=1'), 'bad q20_emmc')
+    ok(errs_of(b, 'nosmp q20_emmc=off') == [], 'q20_emmc=off needs no code')
     ok(errs_of(b, 'nosmp q20_sd=on') == [] and errs_of(b, 'nosmp q20_sd=off') == [], 'good q20_sd')
     ok(errs_of(b, 'nosmp q20_sd=debug') == [] and errs_of(b, 'nosmp q20_sd=Debug'), 'q20_sd=debug')
     ok(errs_of(b, 'nosmp q20_sd=rw') == [] and errs_of(b, 'nosmp q20_sd=rw-debug') == [], 'q20_sd=rw, rw-debug')

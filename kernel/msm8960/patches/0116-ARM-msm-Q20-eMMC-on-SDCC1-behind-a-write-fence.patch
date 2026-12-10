@@ -1,0 +1,844 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenzo Giannoccaro <93546162+giannoccarol@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 13:46:55 +0100
+Subject: [PATCH] ARM: msm: Q20: eMMC on SDCC1 behind a write fence
+
+The eMMC holds BB10, the per-phone data and the modem firmware below
+the partition user0, BB10's data, where an installation on the internal storage puts Android's images
+as plain files.  Q20_EMMC, with q20_emmc=on or rw on the command line,
+registers SDCC1 (PIO, 8 bit) on the rails BB10 left on: L5 is read over
+SSBI and must be on, nothing is written to the PMIC, the pads are left
+as BB10 set them, and the pad supply is a regulator of this file that
+reports the board's fixed 1.8 V.
+
+Every request of the host goes through a fence before it reaches the
+controller: reads, status and card set-up pass; CMD6 passes only as
+"write byte" to fields a reset forgets, and to the partition
+configuration only with the user area selected, so boot partitions and
+RPMB cannot be reached; CMD24 and CMD25 pass only for a block-addressed
+card, inside user0 (hard-coded, measured on the phone) and inside an
+entry of an allow table that user space writes to /proc/q20_emmc and
+seals; everything else, erase and write protection included, ends with
+-EPERM.  The fence goes into the host's operations at the first
+set_ios(), before the core looks at the card, and at the same moment
+the capabilities msm_sdcc gives every host that would write persistent
+card fields (BKOPS_EN, sanitize, packed commands, power-off
+notification, cache) and erase are taken out.  With q20_emmc=on the
+slot also reports write protection.
+---
+ arch/arm/mach-msm/Kconfig          |  19 +
+ arch/arm/mach-msm/Makefile         |   1 +
+ arch/arm/mach-msm/board-q20-emmc.c | 762 +++++++++++++++++++++++++++++
+ 3 files changed, 782 insertions(+)
+ create mode 100644 arch/arm/mach-msm/board-q20-emmc.c
+
+diff --git a/arch/arm/mach-msm/Kconfig b/arch/arm/mach-msm/Kconfig
+index fb22e000..b83af008 100644
+--- a/arch/arm/mach-msm/Kconfig
++++ b/arch/arm/mach-msm/Kconfig
+@@ -1175,6 +1175,25 @@ config Q20_TZ_WDT
+ 	  Nothing pets across a suspend: use it with Q20_STAY_AWAKE.
+ 	  Hidden while the q20_defconfig initramfs is built in, like Q20_USB.
+ 
++config Q20_EMMC
++	bool "Q20: eMMC on SDCC1 behind a write fence"
++	depends on INITRAMFS_SOURCE="" || INITRAMFS_SOURCE="/src/q20-initramfs-test/initramfs.list"
++	depends on Q20_TFT_WDT && MSM_SSBI && MMC_MSM && !MMC_MSM_SDC1_SUPPORT
++	depends on REGULATOR && PROC_FS
++	help
++	  The eMMC holds BB10, the per-phone data and the modem firmware.
++	  With this option, and q20_emmc=on or q20_emmc=rw on the command
++	  line, the kernel registers SDCC1 (PIO, 8 bit) on the rails BB10
++	  left on, without writing to the PMIC, and puts a fence in front of
++	  the controller: only reads, status, card set-up and volatile CMD6
++	  switches pass; writes pass only inside the partition user0 and
++	  inside the entries of an allow table that user space writes to
++	  /proc/q20_emmc and seals.  Boot partitions and RPMB cannot be
++	  selected; erase and write protection commands are refused.  With
++	  q20_emmc=on the block device is read-only as well.  The default is
++	  off: nothing is read or registered.
++	  See arch/arm/mach-msm/board-q20-emmc.c.
++
+ config Q20_SD
+ 	bool "Q20: microSD on SDCC3, on the rails BB10 left on"
+ 	depends on INITRAMFS_SOURCE="" || INITRAMFS_SOURCE="/src/q20-initramfs-test/initramfs.list"
+diff --git a/arch/arm/mach-msm/Makefile b/arch/arm/mach-msm/Makefile
+index e7b1f4d4..dd90d8dc 100644
+--- a/arch/arm/mach-msm/Makefile
++++ b/arch/arm/mach-msm/Makefile
+@@ -347,6 +347,7 @@ obj-$(CONFIG_Q20_WIFI) += board-q20-wifi.o
+ obj-$(CONFIG_Q20_TZ_WDT) += board-q20-tzwdt.o q20-tz-smc.o
+ AFLAGS_q20-tz-smc.o :=$(call as-instr,.arch_extension sec,-DREQUIRES_SEC=1)
+ obj-$(CONFIG_Q20_SD) += board-q20-sd.o
++obj-$(CONFIG_Q20_EMMC) += board-q20-emmc.o
+ obj-$(CONFIG_Q20_FB) += board-q20-display.o
+ obj-$(CONFIG_Q20_GPU) += board-q20-gpu.o
+ obj-$(CONFIG_Q20_CLK_MEASURE) += board-q20-clkmeas.o
+diff --git a/arch/arm/mach-msm/board-q20-emmc.c b/arch/arm/mach-msm/board-q20-emmc.c
+new file mode 100644
+index 00000000..05985f1a
+--- /dev/null
++++ b/arch/arm/mach-msm/board-q20-emmc.c
+@@ -0,0 +1,762 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Copyright The bb2droid Authors */
++/*
++ * BlackBerry Classic (Q20): the eMMC on SDCC1, behind a write fence
++ * (CONFIG_Q20_EMMC).  For an installation of Android on the internal storage,
++ * in files of BB10's own data partition.
++ *
++ * The eMMC holds BB10 itself, the per-phone data (nvram0, cal_work0, an
++ * unnamed region with a protected copy of a per-phone record) and the modem
++ * firmware, below the partition user0 (BB10's data).  Android's images are
++ * plain files in user0, and Linux may write their sectors and nothing else.
++ * So this file does not trust the block layer, the file systems or the
++ * ioctls to stay inside: it filters every request of this host before it
++ * reaches the controller.
++ *
++ * The fence (q20_emmc_request):
++ *   - Passed: reads (CMD17, CMD18), status and stop (CMD12, CMD13), the
++ *     identification and set-up commands of card initialisation (CMD0, 1, 2,
++ *     3, 7, 8, 9, 10, 16), the probes the core sends before it knows the card
++ *     is an MMC (CMD5, CMD52, CMD55, ACMD41; an eMMC does not answer them),
++ *     the bus tests (CMD14, CMD19) and CMD23 without the packed flag.
++ *   - CMD6 SWITCH: only "write byte" to fields that a reset forgets: bus
++ *     width (183), HS timing (185), power class (187), HPI (161), erase group
++ *     definition (175), cache flush and control (32, 33), power-off
++ *     notification (34), and partition configuration (179) only with the
++ *     access bits 0, the user area.  Boot partitions and RPMB can therefore
++ *     never be selected, and BKOPS_EN, the write protection, the boot
++ *     configuration and every one-time field are out of reach.  (This card's
++ *     boot configuration is permanently locked anyway, BOOT_CONFIG_PROT 0x10.)
++ *   - CMD24 and CMD25 (writes): only when the card is block addressed, the
++ *     allow table has been sealed, and every sector lies inside user0
++ *     (hard-coded below, measured on the phone) and inside one entry of the
++ *     table.
++ *   - Everything else, the erase commands (CMD35, 36, 38) and the write
++ *     protection commands (CMD28, 29) included, is refused: the request ends
++ *     with -EPERM without reaching the controller, and is counted.
++ * The fence is installed in the host's operations in the first set_ios(),
++ * which mmc_add_host() makes before the card is looked at; until it is in,
++ * the slot reports write protection.  The capabilities that would make the
++ * core write persistent card fields on its own (BKOPS_EN, sanitize, packed
++ * commands, power-off notification, cache) are taken out at the same moment,
++ * and so is erase (no discard).
++ *
++ * The allow table: /proc/q20_emmc, root only.  Lines "allow <first sector>
++ * <sectors>" (absolute eMMC sectors, as bb10/emmc-map prints them), then
++ * "seal".  An entry outside user0 is refused when it is written.  After
++ * "seal" nothing can be added or removed until the next boot.  Reading the
++ * file shows the table, whether it is sealed, and how many requests were
++ * refused.
++ *
++ * Kernel command line:
++ *   q20_emmc=off  (default) nothing is read or registered
++ *   q20_emmc=on   SDCC1 registered, the block device read-only (write
++ *                 protection reported) and the fence in place
++ *   q20_emmc=rw   as on, and the block device writable: writes still go
++ *                 through the fence and need a sealed allow table
++ *
++ * The card comes over in whatever state BB10 left it, possibly in the middle
++ * of a transfer.  The controller is reset by the driver and the core starts
++ * with CMD0.  The rails are BB10's: L5 (the card supply) is read over SSBI and
++ * must be on; nothing is written to the PMIC.  The pad supply is fixed at
++ * 1.8 V (S4), as in the stock board file of the MSM8960 (board-8960-storage.c),
++ * and is presented to msm_sdcc by a regulator of this file that only
++ * remembers.  The pads (TLMM 0x20A0) are left as BB10 set them.
++ */
++#include <linux/kernel.h>
++#include <linux/init.h>
++#include <linux/module.h>
++#include <linux/device.h>
++#include <linux/platform_device.h>
++#include <linux/delay.h>
++#include <linux/clkdev.h>
++#include <linux/io.h>
++#include <linux/err.h>
++#include <linux/ioport.h>
++#include <linux/string.h>
++#include <linux/spinlock.h>
++#include <linux/ratelimit.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/uaccess.h>
++#include <linux/mmc/host.h>
++#include <linux/mmc/core.h>
++#include <linux/mmc/card.h>
++#include <linux/mmc/mmc.h>
++#include <linux/mmc/sd.h>
++#include <linux/mmc/sdio.h>
++#include <linux/msm_ssbi.h>
++#include <linux/regulator/driver.h>
++#include <linux/regulator/machine.h>
++
++#include <asm/mach-types.h>
++#include <asm/mach/mmc.h>
++#include <mach/board.h>
++#include <mach/irqs.h>
++#include <mach/msm_iomap.h>
++#include <mach/clk-provider.h>
++
++#include "clock-local.h"
++
++/* ---- user0, measured on the phone (docs/research/emmc.md) --------------- */
++#define Q20_USER0_FIRST		2883584u	/* sectors from the start of the user area */
++#define Q20_USER0_SECTORS	27893760u
++#define Q20_USER0_END		(Q20_USER0_FIRST + Q20_USER0_SECTORS)
++#define Q20_EMMC_MAX_EXTENTS	64
++
++/* ---- PMIC: read only ------------------------------------------------------ */
++#define Q20_PM_REG_L5_CTRL	0x0B6	/* eMMC card supply */
++#define Q20_PM_LDO_ENABLE	0x80
++#define Q20_SSBI_BUS_NAME	"msm_ssbi.0"	/* board-q20-tft.c */
++
++/* ---- pads and controller ------------------------------------------------- */
++#define Q20_SDC1_HDRV_PULL_CTL	(MSM_TLMM_BASE + 0x20A0)
++#define Q20_SDC1_PHYS		0x12400000	/* MSM_SDC1_BASE, devices-8960.c */
++#define Q20_SDC1_SIZE		0x800		/* up to the DML block */
++
++/* ---- clock controller (clock-8960.c: SDCn_*_REG(1), sdc1_clk, sdc1_p_clk) */
++#define Q20_CC(off)			(MSM_CLK_CTL_BASE + (off))
++#define Q20_SDC1_HCLK_CTL		Q20_CC(0x2820)
++#define Q20_SDC1_APPS_CLK_MD		Q20_CC(0x2828)
++#define Q20_SDC1_APPS_CLK_NS		Q20_CC(0x282C)
++#define Q20_SDC1_RESET			Q20_CC(0x2830)
++#define Q20_CLK_HALT_DFAB_STATE		Q20_CC(0x2FC8)
++#define Q20_BB_PLL8_STATUS		Q20_CC(0x3158)
++#define Q20_BB_PLL_ENA_SC0		Q20_CC(0x34C0)
++#define Q20_PLL8_VOTE			BIT(8)
++#define Q20_PLL8_ACTIVE			BIT(16)
++#define Q20_SDC1_HCLK_EN		BIT(4)
++#define Q20_SDC1_HCLK_HALT		BIT(11)
++#define Q20_SDC1_CLK_HALT		BIT(6)	/* the card clock branch */
++#define Q20_PLL8_BB_MUX			3
++
++enum q20_emmc_mode { Q20_EMMC_OFF, Q20_EMMC_ON, Q20_EMMC_RW };
++static enum q20_emmc_mode q20_emmc_mode;
++
++/* ---- the allow table and the counters ------------------------------------ */
++struct q20_emmc_extent {
++	u32 first;
++	u32 count;
++};
++
++static DEFINE_SPINLOCK(q20_emmc_lock);
++static struct q20_emmc_extent q20_emmc_allow[Q20_EMMC_MAX_EXTENTS];
++static int q20_emmc_allow_n;
++static bool q20_emmc_sealed;
++static unsigned long q20_emmc_refused, q20_emmc_writes_passed;
++static u32 q20_emmc_last_refused_op, q20_emmc_last_refused_arg;
++
++static bool q20_emmc_in_user0(u32 first, u32 count)
++{
++	return count && first >= Q20_USER0_FIRST && first < Q20_USER0_END &&
++	       count <= Q20_USER0_END - first;
++}
++
++/* Called with q20_emmc_lock held. */
++static bool q20_emmc_write_ok(u32 first, u32 count)
++{
++	int i;
++
++	if (!q20_emmc_sealed || !q20_emmc_in_user0(first, count))
++		return false;
++	for (i = 0; i < q20_emmc_allow_n; i++) {
++		const struct q20_emmc_extent *e = &q20_emmc_allow[i];
++
++		if (first >= e->first && first - e->first < e->count &&
++		    count <= e->count - (first - e->first))
++			return true;
++	}
++	return false;
++}
++
++/* ---- the fence ------------------------------------------------------------ */
++static bool q20_emmc_fenced;		/* installed in the host's operations */
++static const struct mmc_host_ops *q20_emmc_orig_ops;
++static struct mmc_host_ops q20_emmc_ops;
++
++/* CMD6: only "write byte" to fields a reset forgets; see the top comment. */
++static bool q20_emmc_switch_ok(u32 arg)
++{
++	u32 access = (arg >> 24) & 0x3, index = (arg >> 16) & 0xff;
++	u32 value = (arg >> 8) & 0xff;
++
++	if (access != MMC_SWITCH_MODE_WRITE_BYTE)
++		return false;
++	switch (index) {
++	case EXT_CSD_BUS_WIDTH:
++	case EXT_CSD_HS_TIMING:
++	case EXT_CSD_POWER_CLASS:
++	case EXT_CSD_HPI_MGMT:
++	case EXT_CSD_ERASE_GROUP_DEF:
++	case EXT_CSD_FLUSH_CACHE:
++	case EXT_CSD_CACHE_CTRL:
++	case EXT_CSD_POWER_OFF_NOTIFICATION:
++		return true;
++	case EXT_CSD_PART_CONFIG:
++		return (value & EXT_CSD_PART_CONFIG_ACC_MASK) == 0;
++	}
++	return false;
++}
++
++/* Is one command of a request allowed?  Called with q20_emmc_lock held. */
++static bool q20_emmc_cmd_ok(struct mmc_host *mmc, struct mmc_command *cmd,
++			    struct mmc_data *data)
++{
++	switch (cmd->opcode) {
++	case MMC_GO_IDLE_STATE:			/* 0 */
++	case MMC_SEND_OP_COND:			/* 1 */
++	case MMC_ALL_SEND_CID:			/* 2 */
++	case MMC_SET_RELATIVE_ADDR:		/* 3 */
++	case SD_IO_SEND_OP_COND:		/* 5, not answered by an eMMC */
++	case MMC_SELECT_CARD:			/* 7 */
++	case MMC_SEND_EXT_CSD:			/* 8, SD_SEND_IF_COND for SD */
++	case MMC_SEND_CSD:			/* 9 */
++	case MMC_SEND_CID:			/* 10 */
++	case MMC_STOP_TRANSMISSION:		/* 12 */
++	case MMC_SEND_STATUS:			/* 13 */
++	case MMC_BUS_TEST_R:			/* 14 */
++	case MMC_SET_BLOCKLEN:			/* 16 */
++	case MMC_READ_SINGLE_BLOCK:		/* 17 */
++	case MMC_READ_MULTIPLE_BLOCK:		/* 18 */
++	case MMC_BUS_TEST_W:			/* 19, into the card's buffer */
++	case SD_APP_OP_COND:			/* 41 */
++	case SD_IO_RW_DIRECT:			/* 52 */
++	case MMC_APP_CMD:			/* 55 */
++		return !data || !(data->flags & MMC_DATA_WRITE) ||
++		       cmd->opcode == MMC_BUS_TEST_W;
++	case MMC_SET_BLOCK_COUNT:		/* 23 */
++		return !(cmd->arg & (1u << 30));	/* not packed */
++	case MMC_SWITCH:			/* 6 */
++		return !data && q20_emmc_switch_ok(cmd->arg);
++	case MMC_WRITE_BLOCK:			/* 24 */
++	case MMC_WRITE_MULTIPLE_BLOCK:		/* 25 */
++		if (!data || data->blksz != 512 || !mmc->card ||
++		    !mmc_card_blockaddr(mmc->card))
++			return false;
++		return q20_emmc_write_ok(cmd->arg, data->blocks);
++	}
++	return false;
++}
++
++static void q20_emmc_refuse(struct mmc_host *mmc, struct mmc_request *mrq)
++{
++	mrq->cmd->error = -EPERM;
++	if (mrq->sbc)
++		mrq->sbc->error = -EPERM;
++	if (mrq->data) {
++		mrq->data->error = -EPERM;
++		mrq->data->bytes_xfered = 0;
++	}
++	if (mrq->stop)
++		mrq->stop->error = 0;
++	mmc_request_done(mmc, mrq);
++}
++
++static void q20_emmc_request(struct mmc_host *mmc, struct mmc_request *mrq)
++{
++	unsigned long flags;
++	bool ok, write;
++
++	spin_lock_irqsave(&q20_emmc_lock, flags);
++	ok = q20_emmc_cmd_ok(mmc, mrq->cmd, mrq->data) &&
++	     (!mrq->sbc || q20_emmc_cmd_ok(mmc, mrq->sbc, NULL)) &&
++	     (!mrq->stop || mrq->stop->opcode == MMC_STOP_TRANSMISSION);
++	write = mrq->data && (mrq->data->flags & MMC_DATA_WRITE) &&
++		mrq->cmd->opcode != MMC_BUS_TEST_W;
++	if (ok && write)
++		q20_emmc_writes_passed++;
++	if (!ok) {
++		q20_emmc_refused++;
++		q20_emmc_last_refused_op = mrq->cmd->opcode;
++		q20_emmc_last_refused_arg = mrq->cmd->arg;
++	}
++	spin_unlock_irqrestore(&q20_emmc_lock, flags);
++
++	if (ok) {
++		q20_emmc_orig_ops->request(mmc, mrq);
++		return;
++	}
++	pr_warn_ratelimited("q20: emmc: refused CMD%u arg 0x%08x%s (%lu refused so far)\n",
++			    mrq->cmd->opcode, mrq->cmd->arg,
++			    write ? ", a write" : "", q20_emmc_refused);
++	q20_emmc_refuse(mmc, mrq);
++}
++
++/*
++ * Put the fence into the host's operations and take out what would make the
++ * core write persistent card fields on its own.  Called from the first
++ * set_ios(), inside mmc_add_host() and before the core looks at the card.
++ */
++static void q20_emmc_install(struct device *dev)
++{
++	struct mmc_host *mmc = dev_get_drvdata(dev);
++
++	if (q20_emmc_fenced || !mmc || !mmc->ops || !mmc->ops->request)
++		return;
++	mmc->caps &= ~MMC_CAP_ERASE;
++	mmc->caps2 &= ~(MMC_CAP2_INIT_BKOPS | MMC_CAP2_SANITIZE |
++			MMC_CAP2_PACKED_WR | MMC_CAP2_PACKED_WR_CONTROL |
++			MMC_CAP2_POWEROFF_NOTIFY | MMC_CAP2_CACHE_CTRL);
++	mmc->caps2 |= MMC_CAP2_BOOTPART_NOACC;
++	q20_emmc_ops = *mmc->ops;
++	q20_emmc_ops.request = q20_emmc_request;
++	q20_emmc_orig_ops = mmc->ops;
++	mmc->ops = &q20_emmc_ops;
++	q20_emmc_fenced = true;
++	pr_info("q20: emmc: %s: write fence in place (caps 0x%lx caps2 0x%lx)\n",
++		mmc_hostname(mmc), (unsigned long)mmc->caps,
++		(unsigned long)mmc->caps2);
++}
++
++/*
++ * Called by msm_sdcc in place of its regulator code: nothing to switch.  The
++ * first call comes from the set_ios() that powers the slot off when the host
++ * is added, before any request.
++ */
++static u32 q20_emmc_translate_vdd(struct device *dev, unsigned int vdd)
++{
++	if (!q20_emmc_fenced)
++		q20_emmc_install(dev);
++	return 0;
++}
++
++/* 1: write protected (read-only block device).  0 only with q20_emmc=rw and the fence in. */
++static int q20_emmc_wpswitch(struct device *dev)
++{
++	return (q20_emmc_mode == Q20_EMMC_RW && q20_emmc_fenced) ? 0 : 1;
++}
++
++/* ---- /proc/q20_emmc --------------------------------------------------------- */
++static int q20_emmc_proc_show(struct seq_file *m, void *v)
++{
++	unsigned long flags;
++	int i;
++
++	spin_lock_irqsave(&q20_emmc_lock, flags);
++	seq_printf(m, "mode %s fence %s sealed %d entries %d refused %lu writes-passed %lu last-refused CMD%u 0x%08x\n",
++		   q20_emmc_mode == Q20_EMMC_RW ? "rw" : "on",
++		   q20_emmc_fenced ? "in" : "out", q20_emmc_sealed,
++		   q20_emmc_allow_n, q20_emmc_refused, q20_emmc_writes_passed,
++		   q20_emmc_last_refused_op, q20_emmc_last_refused_arg);
++	seq_printf(m, "user0 %u %u\n", Q20_USER0_FIRST, Q20_USER0_SECTORS);
++	for (i = 0; i < q20_emmc_allow_n; i++)
++		seq_printf(m, "allow %u %u\n", q20_emmc_allow[i].first,
++			   q20_emmc_allow[i].count);
++	spin_unlock_irqrestore(&q20_emmc_lock, flags);
++	return 0;
++}
++
++static int q20_emmc_proc_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, q20_emmc_proc_show, NULL);
++}
++
++/* One line per write: "allow <first> <count>" or "seal". */
++static ssize_t q20_emmc_proc_write(struct file *file, const char __user *ubuf,
++				   size_t len, loff_t *ppos)
++{
++	char line[64];
++	unsigned int first, count;
++	unsigned long flags;
++	int rc = -EINVAL;
++
++	if (len >= sizeof(line))
++		return -EINVAL;
++	if (copy_from_user(line, ubuf, len))
++		return -EFAULT;
++	line[len] = 0;
++	strim(line);
++
++	spin_lock_irqsave(&q20_emmc_lock, flags);
++	if (q20_emmc_sealed) {
++		rc = -EPERM;
++	} else if (!strcmp(line, "seal")) {
++		q20_emmc_sealed = true;
++		rc = 0;
++	} else if (sscanf(line, "allow %u %u", &first, &count) == 2) {
++		if (!q20_emmc_in_user0(first, count))
++			rc = -ERANGE;
++		else if (q20_emmc_allow_n == Q20_EMMC_MAX_EXTENTS)
++			rc = -ENOSPC;
++		else {
++			q20_emmc_allow[q20_emmc_allow_n].first = first;
++			q20_emmc_allow[q20_emmc_allow_n].count = count;
++			q20_emmc_allow_n++;
++			rc = 0;
++		}
++	}
++	spin_unlock_irqrestore(&q20_emmc_lock, flags);
++	if (rc == 0)
++		pr_info("q20: emmc: allow table: %s\n", line);
++	else
++		pr_warn("q20: emmc: allow table: '%s' refused (%d)\n", line, rc);
++	return rc ? rc : len;
++}
++
++static const struct file_operations q20_emmc_proc_fops = {
++	.owner = THIS_MODULE,
++	.open = q20_emmc_proc_open,
++	.read = seq_read,
++	.llseek = seq_lseek,
++	.release = single_release,
++	.write = q20_emmc_proc_write,
++};
++
++/* ---- the pad supply as msm_sdcc sees it: remembered, never programmed --- */
++static bool q20_emmc_vdd_io_on = true;
++
++static int q20_emmc_rail_get_voltage(struct regulator_dev *rdev)
++{
++	return 1800000;
++}
++
++static int q20_emmc_rail_enable(struct regulator_dev *rdev)
++{
++	q20_emmc_vdd_io_on = true;
++	return 0;
++}
++
++static int q20_emmc_rail_disable(struct regulator_dev *rdev)
++{
++	q20_emmc_vdd_io_on = false;
++	return 0;
++}
++
++static int q20_emmc_rail_is_enabled(struct regulator_dev *rdev)
++{
++	return q20_emmc_vdd_io_on;
++}
++
++static struct regulator_ops q20_emmc_rail_ops = {
++	.get_voltage = q20_emmc_rail_get_voltage,
++	.enable = q20_emmc_rail_enable,
++	.disable = q20_emmc_rail_disable,
++	.is_enabled = q20_emmc_rail_is_enabled,
++};
++
++static struct regulator_desc q20_emmc_rail_desc = {
++	.name = "q20_emmc_s4_vdd_io",
++	.ops = &q20_emmc_rail_ops,
++	.type = REGULATOR_VOLTAGE,
++	.owner = THIS_MODULE,
++};
++
++static struct regulator_consumer_supply q20_emmc_rail_supply =
++	REGULATOR_SUPPLY("sdc_vdd_io", "msm_sdcc.1");
++
++static struct regulator_init_data q20_emmc_rail_init = {
++	.constraints = {
++		.name = "q20_emmc_s4_vdd_io",
++		.valid_ops_mask = REGULATOR_CHANGE_STATUS,
++	},
++	.num_consumer_supplies = 1,
++	.consumer_supplies = &q20_emmc_rail_supply,
++};
++
++static struct platform_device q20_emmc_rails_device = {
++	.name = "q20-emmc-rails",
++	.id = -1,
++};
++
++static struct msm_mmc_reg_data q20_sdc1_vdd_io = {
++	.name = "sdc_vdd_io",
++	.always_on = 1,
++};
++
++static struct msm_mmc_slot_reg_data q20_sdc1_vreg_data = {
++	.vdd_data = NULL,
++	.vdd_io_data = NULL,
++};
++
++static unsigned int q20_sdc1_sup_clk_rates[] = {
++	400000, 24000000, 48000000
++};
++
++static struct mmc_platform_data q20_sdc1_data = {
++	/* L5 is 2.95 V.  No regulator is switched: see the top comment. */
++	.ocr_mask	= MMC_VDD_27_28 | MMC_VDD_28_29,
++	.mmc_bus_width	= MMC_CAP_8_BIT_DATA,
++	.sup_clk_table	= q20_sdc1_sup_clk_rates,
++	.sup_clk_cnt	= ARRAY_SIZE(q20_sdc1_sup_clk_rates),
++	.pin_data	= NULL,		/* dedicated pads, left as BB10 set them */
++	.vreg_data	= &q20_sdc1_vreg_data,
++	.translate_vdd	= q20_emmc_translate_vdd,
++	.wpswitch	= q20_emmc_wpswitch,
++	.nonremovable	= true,
++	.disable_runtime_pm = true,
++	/* No .uhs_caps2 (no HS200), no .packed_write, no bus voting. */
++};
++
++static struct resource q20_sdc1_resources[] = {
++	{
++		.name	= "core_mem",
++		.start	= Q20_SDC1_PHYS,
++		.end	= Q20_SDC1_PHYS + Q20_SDC1_SIZE - 1,
++		.flags	= IORESOURCE_MEM,
++	},
++	{
++		.name	= "core_irq",
++		.start	= SDC1_IRQ_0,
++		.end	= SDC1_IRQ_0,
++		.flags	= IORESOURCE_IRQ,
++	},
++};
++
++static struct platform_device q20_sdc1_device = {
++	.name		= "msm_sdcc",
++	.id		= 1,
++	.num_resources	= ARRAY_SIZE(q20_sdc1_resources),
++	.resource	= q20_sdc1_resources,
++	.dev		= {
++		.coherent_dma_mask = 0xffffffff,
++		.platform_data = &q20_sdc1_data,
++	},
++};
++
++/* ---- SDC1 clocks ------------------------------------------------------------ */
++
++/* Stands for PLL8 (384 MHz), as q20_sd_pll8_clk of board-q20-sd.c. */
++static int q20_emmc_pll8_enable(struct clk *c)
++{
++	u32 ena = readl_relaxed(Q20_BB_PLL_ENA_SC0);
++	int n;
++
++	if (!(ena & Q20_PLL8_VOTE)) {
++		writel_relaxed(ena | Q20_PLL8_VOTE, Q20_BB_PLL_ENA_SC0);
++		mb();
++		pr_info("q20: emmc: PLL8 had no apps vote (BB_PLL_ENA_SC0 0x%x): voted\n",
++			ena);
++	}
++	for (n = 0; n < 1000; n++) {
++		if (readl_relaxed(Q20_BB_PLL8_STATUS) & Q20_PLL8_ACTIVE)
++			return 0;
++		udelay(1);
++	}
++	pr_err("q20: emmc: PLL8 is not active (status 0x%x)\n",
++	       readl_relaxed(Q20_BB_PLL8_STATUS));
++	return -ETIMEDOUT;
++}
++
++static struct clk_ops q20_emmc_pll8_ops = {
++	.enable = q20_emmc_pll8_enable,
++};
++
++static struct clk q20_emmc_pll8_clk = {
++	.dbg_name = "q20_emmc_pll8_clk",
++	.ops = &q20_emmc_pll8_ops,
++	.rate = 384000000,
++	CLK_INIT(q20_emmc_pll8_clk),
++};
++
++/* F_SDC() of clock-8960.c with the source fixed to PLL8. */
++#define Q20_F_SDC(f, d, m, n) \
++	{ \
++		.freq_hz = f, \
++		.src_clk = &q20_emmc_pll8_clk, \
++		.md_val = MD8(16, m, 0, n), \
++		.ns_val = NS(23, 16, n, m, 5, 4, 3, d, 2, 0, Q20_PLL8_BB_MUX), \
++	}
++
++static struct clk_freq_tbl q20_clk_tbl_sdc1[] = {
++	Q20_F_SDC(  400000, 4, 1, 240),
++	Q20_F_SDC(24000000, 4, 1,   4),
++	Q20_F_SDC(48000000, 4, 1,   2),
++	F_END
++};
++
++/* CLK_SDC(sdc1_clk, 1, 6, ...) of clock-8960.c without the voltage class. */
++static struct rcg_clk q20_sdc1_clk = {
++	.b = {
++		.ctl_reg = Q20_SDC1_APPS_CLK_NS,
++		.en_mask = BIT(9),
++		.reset_reg = Q20_SDC1_RESET,
++		.reset_mask = BIT(0),
++		.halt_reg = Q20_CLK_HALT_DFAB_STATE,
++		.halt_bit = 6,
++	},
++	.ns_reg = Q20_SDC1_APPS_CLK_NS,
++	.md_reg = Q20_SDC1_APPS_CLK_MD,
++	.root_en_mask = BIT(11),
++	.ns_mask = (BM(23, 16) | BM(6, 0)),
++	.mnd_en_mask = BIT(8),
++	.set_rate = set_rate_mnd,
++	.freq_tbl = q20_clk_tbl_sdc1,
++	.current_freq = &rcg_dummy_freq,
++	.c = {
++		.dbg_name = "q20_sdc1_clk",
++		.ops = &clk_ops_rcg,
++		CLK_INIT(q20_sdc1_clk.c),
++	},
++};
++
++/* sdc1_p_clk of clock-8960.c without hardware clock gating. */
++static struct branch_clk q20_sdc1_p_clk = {
++	.b = {
++		.ctl_reg = Q20_SDC1_HCLK_CTL,
++		.en_mask = Q20_SDC1_HCLK_EN,
++		.halt_reg = Q20_CLK_HALT_DFAB_STATE,
++		.halt_bit = 11,
++	},
++	.c = {
++		.dbg_name = "q20_sdc1_p_clk",
++		.ops = &clk_ops_branch,
++		CLK_INIT(q20_sdc1_p_clk.c),
++	},
++};
++
++static struct clk_lookup q20_sdc1_clocks[] = {
++	CLK_LOOKUP("core_clk", q20_sdc1_clk.c, "msm_sdcc.1"),
++	CLK_LOOKUP("iface_clk", q20_sdc1_p_clk.c, "msm_sdcc.1"),
++};
++
++/*
++ * As q20_sd_bus_alive() of board-q20-sd.c: switch the SDC1 AHB branch on for a
++ * moment, look at its status bit, and, when both clocks run, read (only read)
++ * the controller as BB10 left it.  The register is put back as it was found.
++ */
++static bool __init q20_emmc_bus_alive(void)
++{
++	u32 ctl = readl_relaxed(Q20_SDC1_HCLK_CTL);
++	int n;
++
++	pr_info("q20: emmc: SDC1 as found: HCLK_CTL 0x%x, MD 0x%x, NS 0x%x, RESET 0x%x, pads 0x%x, PLL8 vote %d, PLL8 active %d\n",
++		ctl, readl_relaxed(Q20_SDC1_APPS_CLK_MD),
++		readl_relaxed(Q20_SDC1_APPS_CLK_NS),
++		readl_relaxed(Q20_SDC1_RESET),
++		readl_relaxed(Q20_SDC1_HDRV_PULL_CTL),
++		!!(readl_relaxed(Q20_BB_PLL_ENA_SC0) & Q20_PLL8_VOTE),
++		!!(readl_relaxed(Q20_BB_PLL8_STATUS) & Q20_PLL8_ACTIVE));
++
++	writel_relaxed(ctl | Q20_SDC1_HCLK_EN, Q20_SDC1_HCLK_CTL);
++	mb();
++	for (n = 0; n < 500; n++) {
++		if (!(readl_relaxed(Q20_CLK_HALT_DFAB_STATE) &
++		      Q20_SDC1_HCLK_HALT))
++			break;
++		udelay(1);
++	}
++	if (n < 500 && !(readl_relaxed(Q20_CLK_HALT_DFAB_STATE) &
++			 Q20_SDC1_CLK_HALT)) {
++		void __iomem *mci = ioremap(Q20_SDC1_PHYS, Q20_SDC1_SIZE);
++
++		if (mci) {
++			pr_info("q20: emmc: SDCC1 as found: MCI_POWER 0x%x, MCI_CLK 0x%x, MCI_STATUS 0x%x, MCI_VERSION 0x%x\n",
++				readl_relaxed(mci + 0x000),
++				readl_relaxed(mci + 0x004),
++				readl_relaxed(mci + 0x034),
++				readl_relaxed(mci + 0x050));
++			iounmap(mci);
++		}
++	} else if (n < 500) {
++		pr_info("q20: emmc: SDCC1 as found: the card clock is stopped, controller not read\n");
++	}
++	writel_relaxed(ctl, Q20_SDC1_HCLK_CTL);
++	mb();
++	return n < 500;
++}
++
++/* L5's control register over the SSBI bus of board-q20-tft.c.  Read only. */
++static int __init q20_emmc_read_l5(u8 *l5)
++{
++	struct device *bus;
++	int rc;
++
++	bus = bus_find_device_by_name(&platform_bus_type, NULL,
++				      Q20_SSBI_BUS_NAME);
++	if (!bus)
++		return -ENODEV;
++	if (!bus->driver || !dev_get_drvdata(bus)) {
++		put_device(bus);
++		return -ENODEV;
++	}
++	rc = msm_ssbi_read(bus, Q20_PM_REG_L5_CTRL, l5, 1);
++	put_device(bus);
++	return rc;
++}
++
++static int __init q20_emmc_setup(char *p)
++{
++	if (!p)
++		return -EINVAL;
++	if (!strcmp(p, "off"))
++		q20_emmc_mode = Q20_EMMC_OFF;
++	else if (!strcmp(p, "on"))
++		q20_emmc_mode = Q20_EMMC_ON;
++	else if (!strcmp(p, "rw"))
++		q20_emmc_mode = Q20_EMMC_RW;
++	else
++		return -EINVAL;
++	return 0;
++}
++early_param("q20_emmc", q20_emmc_setup);
++
++/*
++ * subsys_initcall: after board-q20-tft.c has registered the SSBI bus
++ * (arch_initcall) and before the msm_sdcc driver (device_initcall).
++ */
++static int __init q20_emmc_init(void)
++{
++	struct regulator_dev *rdev;
++	u8 l5 = 0;
++	int rc;
++
++	if (!machine_is_bb_classic())
++		return 0;
++	if (q20_emmc_mode == Q20_EMMC_OFF) {
++		pr_info("q20: emmc: off (q20_emmc=on to read the eMMC on SDCC1)\n");
++		return 0;
++	}
++
++	rc = q20_emmc_read_l5(&l5);
++	if (rc) {
++		pr_err("q20: emmc: cannot read the PMIC (%d; q20_tft=none?): card supply unknown, not probing\n",
++		       rc);
++		return 0;
++	}
++	if (!(l5 & Q20_PM_LDO_ENABLE)) {
++		pr_err("q20: emmc: L5 control 0x%02x: the card supply is off, not probing\n",
++		       l5);
++		return 0;
++	}
++	pr_info("q20: emmc: L5 control 0x%02x (card supply on, as BB10 left it)\n",
++		l5);
++
++	if (!q20_emmc_bus_alive()) {
++		pr_err("q20: emmc: the SDC1 bus clock does not start (CLK_HALT_DFAB_STATE 0x%x): nothing registered\n",
++		       readl_relaxed(Q20_CLK_HALT_DFAB_STATE));
++		return 0;
++	}
++
++	if (!proc_create("q20_emmc", 0600, NULL, &q20_emmc_proc_fops)) {
++		pr_err("q20: emmc: no /proc/q20_emmc: nothing registered\n");
++		return 0;
++	}
++
++	rc = platform_device_register(&q20_emmc_rails_device);
++	if (!rc) {
++		rdev = regulator_register(&q20_emmc_rail_desc,
++					  &q20_emmc_rails_device.dev,
++					  &q20_emmc_rail_init, NULL, NULL);
++		if (!IS_ERR(rdev))
++			q20_sdc1_vreg_data.vdd_io_data = &q20_sdc1_vdd_io;
++		else
++			pr_err("q20: emmc: regulator %s = %ld: no pad rail for msm_sdcc\n",
++			       q20_emmc_rail_desc.name, PTR_ERR(rdev));
++	} else {
++		pr_err("q20: emmc: rails device = %d: no pad rail for msm_sdcc\n",
++		       rc);
++	}
++
++	clkdev_add_table(q20_sdc1_clocks, ARRAY_SIZE(q20_sdc1_clocks));
++	rc = platform_device_register(&q20_sdc1_device);
++	if (rc) {
++		pr_err("q20: emmc: SDCC1 device = %d\n", rc);
++		return 0;
++	}
++	pr_info("q20: emmc: SDCC1 registered (%s, PIO, 8 bit, no PMIC access; writes only inside user0 %u+%u and a sealed allow table)\n",
++		q20_emmc_mode == Q20_EMMC_RW ? "writable through the fence" :
++					       "read-only",
++		Q20_USER0_FIRST, Q20_USER0_SECTORS);
++	return 0;
++}
++subsys_initcall(q20_emmc_init);

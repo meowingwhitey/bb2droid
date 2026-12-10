@@ -24,7 +24,7 @@ from a boot configuration (`devices/classic/boot/default.json`, or `development.
 | defconfig | What it is for |
 |---|---|
 | `q20_defconfig` | The minimal configuration. Only what is needed to prove a handoff: the board, the watchdogs, the RAM console and breadcrumbs, and a built-in first-stage `/init` (`initramfs/q20-init.c`) that logs that user space was reached and then restarts into BB10. No USB, storage, display or radio. |
-| `q20_android_defconfig` | The kernel Android runs on. The board, what Android 12L needs from the kernel, and every Classic driver of the series: USB gadget, PMIC and TrustZone watchdogs, Wi-Fi, microSD, display, keyboard, touch screen and trackpad, second core, GPU, battery and thermal, vibrator, sensors, Bluetooth UART. No built-in initramfs: the Android ramdisk comes from the boot bundle as `ATAG_INITRD2`. No test aids (below), and the kernel log is for readers with `CAP_SYSLOG` only. The boot configurations in `devices/classic/boot` are written for it, and `bb10/loader/make-boot-bundle.sh` takes it by default. It builds the Adreno 225 microcode into the kernel (see "GPU microcode"). |
+| `q20_android_defconfig` | The kernel Android runs on. The board, what Android 12L needs from the kernel, and every Classic driver of the series: USB gadget, PMIC and TrustZone watchdogs, Wi-Fi, microSD, the eMMC behind a write fence (off unless `q20_emmc=` is given, see below), display, keyboard, touch screen and trackpad, second core, GPU, battery and thermal, vibrator, sensors, Bluetooth UART. No built-in initramfs: the Android ramdisk comes from the boot bundle as `ATAG_INITRD2`. No test aids (below), and the kernel log is for readers with `CAP_SYSLOG` only. The boot configurations in `devices/classic/boot` are written for it, and `bb10/loader/make-boot-bundle.sh` takes it by default. It builds the Adreno 225 microcode into the kernel (see "GPU microcode"). |
 | `q20_android_test_defconfig` | For development: `q20_android_defconfig` plus the test aids below. A ramdisk passed by the loader is unpacked over the built-in one. |
 
 The two Android configurations have the same driver options with the same values (apart from the default Wi-Fi file paths below). The test
@@ -362,6 +362,51 @@ times, counters, the GPU and camera state; `echo blank|unblank` acts like the sc
 `mmfab=on`) switches it on without another boot. In the files the release builds, the parts sit
 inside `#ifdef CONFIG_Q20_STANDBY` at the end; `board-q20-gpu.c` has an include in place of a blank
 line and an empty macro on its `.get_rate` line, so the release kernel stays byte for byte the same.
+
+### The eMMC behind a write fence (both Android configurations)
+
+For an installation of Android on the internal storage, where the system, vendor and userdata
+images are plain files in BB10's own data partition (user0) and BB10 stays as it is.
+`CONFIG_Q20_EMMC` (patch 0116, `board-q20-emmc.c`; on in the test configuration since 0117 and in
+`q20_android_defconfig` since 0118) registers SDCC1 on the rails BB10 left on and puts a fence in
+front of the controller. It does not trust the block layer, the file systems or the ioctls: every
+request of that host is checked before it reaches the controller.
+
+| `q20_emmc=` | What happens |
+|---|---|
+| `off` (default) | nothing is read or registered |
+| `on` | SDCC1 registered (PIO, 8 bit), the fence in place, and the block device read-only (the slot reports write protection) |
+| `rw` | as `on`, and the block device writable; writes still go through the fence |
+
+The fence (`q20_emmc_request`):
+- **passes** reads, status and stop, the commands of card initialisation, the bus tests, and
+  CMD23 without the packed flag;
+- **passes CMD6** only as "write byte" to fields that a reset forgets (bus width, timing, power
+  class, HPI, erase group definition, cache, power-off notification), and to the partition
+  configuration only with the user area selected, so the boot areas and RPMB can never be
+  selected;
+- **passes writes** (CMD24, CMD25) only for a block-addressed card, after the allow table is
+  sealed, and only when every sector lies inside user0 (hard-coded from the phone's partition
+  table, see [docs/research/emmc.md](../../docs/research/emmc.md)) and inside one entry of the
+  table;
+- **refuses everything else**, erase and write protection included, with `-EPERM` before the
+  controller, and counts it.
+
+It goes into the host's operations at the first `set_ios()`, before the core looks at the card.
+At the same moment the capabilities that would make the MMC core write persistent card fields on
+its own (BKOPS_EN, sanitize, packed commands, power-off notification, cache) and erase are taken
+out. L5, the card supply, is read over SSBI and must be on; nothing is written to the PMIC, and the
+pads stay as BB10 set them.
+
+The allow table is `/proc/q20_emmc` (root only): lines `allow <first sector> <sectors>` in
+absolute eMMC sectors, then `seal`. An entry outside user0 is refused, and after `seal` nothing
+can be added or removed until the next boot. Reading the file shows the mode, the table and the
+refused requests. The installation's ramdisk writes the extents of the userdata image there and
+seals the table before Android starts; system and vendor stay read-only.
+
+`check-image.py` still fails on any SDCC1 address unless the fence's functions are in the image,
+and then accepts it only in the device's resources and in the one read-only mapping that reads the
+controller once after the handoff.
 
 ### CPU clock survey (`/proc/q20_clk`, read only)
 

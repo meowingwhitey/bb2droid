@@ -62,7 +62,8 @@ Android profile (--android)
     for USB. Every sensitive function reached from there needs a reason in CALL_OK_ANDROID
   - Item 3b: the HS-USB core address (0x12500000) appears only in the two board resources and in devices
     that are not registered
-  - The MMC core, the SDCC driver and SSBI are not forbidden here. Only SDCC1 (eMMC) is:
+  - The MMC core, the SDCC driver and SSBI are not forbidden here. Only SDCC1 (eMMC) is (in the Android
+    profiles SDCC1 is accepted in board-q20-emmc.c alone, and only when its write fence is in the image):
     CONFIG_MMC_MSM_SDC1_SUPPORT=n, no resource with the SDCC1 address (0x12400000) may be referenced
     (item 3), and neither may msm_add_sdcc() or the msm_device_sdc* table. The board registers one SD
     controller, SDCC4 in board-q20-wifi.c, and one SSBI slave, the TFT watchdog in board-q20-tft.c
@@ -695,6 +696,12 @@ SDCC_SPAN = 0x3000
 SDCC4_OK = re.compile(r'^q20_sdc4_resources$')
 # Android profiles: SDCC3, which board-q20-sd.c registers when the rails are on.
 SDCC3_OK = re.compile(r'^q20_sdc3_resources$')
+# Android profiles: SDCC1, which board-q20-emmc.c registers behind its write fence (CONFIG_Q20_EMMC, in the test
+# configuration since patch 0117 and in q20_android_defconfig since 0118). Accepted only when the fence is in the
+# image: the request filter (q20_emmc_request) and the hook that installs it before the card is looked at
+# (q20_emmc_translate_vdd).
+SDCC1_OK = re.compile(r'^q20_sdc1_resources$')
+SDCC1_FENCE = ('q20_emmc_request', 'q20_emmc_translate_vdd')
 PRESENT_DRIVERS = ['q20_secondary_entry', 'q20_smp_boot', 'q20_smp_release', 'q20_smp_drain_gic',
                    'q20_sd_init', 'q20_sd_setup', 'q20_sd_pll8_enable', 'q20_sd_wpswitch', 'q20_sdc3_device', 'mmc_blk_probe',
                    'q20_sd_translate_vdd', 'q20_sd_rail_get_voltage', 'q20_sd_dbg_request', 'q20_sd_dbg_set_ios',
@@ -785,6 +792,7 @@ ABSENT_AUDIO_PLAY = ['voc_start_voice_call', 'voice_apr_register', 'dsp_open', '
 # Must be absent from the Android configurations too: the trustzone power policy of kgsl (SCM calls).
 ABSENT_DRIVERS = ['kgsl_pwrscale_policy_tz', 'tz_init', 'tz_idle', 'tz_sleep', 'z180_probe']
 ABSENT_NO_DRIVERS = ['q20_secondary_entry', 'q20_smp_boot', 'q20_smp_release',
+                     'q20_emmc_init', 'q20_emmc_request', 'q20_emmc_translate_vdd', 'q20_sdc1_resources', 'q20_sdc1_device',
                      'q20_sd_init', 'q20_sd_setup', 'q20_sd_pll8_enable', 'q20_sd_wpswitch', 'q20_sdc3_device', 'q20_sdc3_resources',
                      'q20_sd_translate_vdd', 'q20_sd_rail_get_voltage', 'q20_sd_dbg_request', 'q20_sd_dbg_set_ios',
                      'q20_fb_init', 'q20_fb_setup', 'q20_fb_map', 'q20_fb_run', 'q20_fb_frame', 'q20_fb_step_dsi', 'q20_fb_step_mdp',
@@ -955,10 +963,19 @@ def check_vmlinux(elf, cfg):
     else:
         row('OK', 'SDCC and USB devices', 'the symbols do not exist')
     sd = [(loc, kind, v) for loc, kind, v in img.refs_to_range(SDCC1_PHYS[0], SDCC1_PHYS[1], kinds=('word', 'pair'))]
+    fence = ANDROID and all(n in elf.by_name for n in SDCC1_FENCE)
+    if fence:
+        row('OK', 'SDCC1 write fence', '%s are in the image: board-q20-emmc.c filters every request of SDCC1 before the controller' % ', '.join(SDCC1_FENCE))
     for loc, kind, v in sd:
         desc, nm, _sec = where(loc)
         if _sec == '.init.ramfs' and kind == 'word':
             row('note', 'value 0x%08x in the SDCC1 range' % v, desc + ': initramfs data (compressed cpio, not an address)')
+            continue
+        if fence and SDCC1_OK.match(nm) and kind == 'word':
+            row('OK', 'SDCC1 address 0x%08x' % v, desc + ': resource of the device that board-q20-emmc.c registers behind its write fence, with q20_emmc=on or rw')
+            continue
+        if fence and nm == 'q20_emmc_init' and v == SDCC1_PHYS[0]:
+            row('OK', 'SDCC1 address 0x%08x' % v, desc + ': mapping with which q20_emmc_bus_alive() reads the controller once, right after the handoff. Read only')
             continue
         row('note' if DEAD_OK.match(nm) else 'FAIL', 'SDCC1 address 0x%08x' % v, desc)
     if not sd:
@@ -1751,6 +1768,10 @@ IOMAP_OK_ANDROID = [
     ('CLK_CTL', r'^q20_sd_pll8_enable$', 'only sets BB_PLL_ENA_SC0 bit 8 (the PLL8 vote of apps). BB_PLL8_STATUS is read'),
     ('CLK_CTL', r'^q20_sd_(init|bus_alive)$', 'only when L6 and L7 are on: q20_sd_bus_alive() switches SDC3_HCLK_CTL bit 4 on and restores the previous value. Everything else is read'),
     ('TLMM', r'^q20_sd_init$', 'only when L6 and L7 are on: the stock I/O value 0x1edb to SDC3_HDRV_PULL_CTL (0x20A4). No other TLMM register is written'),
+    # board-q20-emmc.c. q20_defconfig does not have these functions (item 4).
+    ('CLK_CTL', r'^q20_emmc_pll8_enable$', 'only sets BB_PLL_ENA_SC0 bit 8 (the PLL8 vote of apps). BB_PLL8_STATUS is read'),
+    ('CLK_CTL', r'^q20_emmc_(init|bus_alive)$', 'only with q20_emmc=on or rw and L5 on: q20_emmc_bus_alive() switches SDC1_HCLK_CTL bit 4 on and restores the previous value. Everything else is read'),
+    ('TLMM', r'^q20_emmc_(init|bus_alive)$', 'read only: SDC1_HDRV_PULL_CTL (0x20A0) for the log. The pads are left as BB10 set them'),
     # board-q20-input.c. q20_defconfig does not have these functions (item 4).
     ('CLK_CTL', r'^q20_in_pll8_enable$', 'only sets BB_PLL_ENA_SC0 bit 8 (the PLL8 vote of apps). BB_PLL8_STATUS is read'),
     ('CLK_CTL', r'^(q20_in_bus_up|q20_input_init)$',
@@ -2542,6 +2563,9 @@ DRIVER_CALL_OK = {
                                        'MD/NS at the 24 MHz of BB10 and the AHB branch running, and unmapped at once (no write)'),
     ('__arm_ioremap', 'q20_in_bus_up'): ('4 bytes (GSBI_CTRL) of GSBI11 0x12440000 or GSBI2 0x16100000. Read once and unmapped at once, only when q20_touch= or q20_tpad= is on and after seeing the pins on '
                                          'the GSBI function and the AHB branch running (to see that the protocol is I2C). No write'),
+    ('__arm_ioremap', 'q20_emmc_init'): ('0x800 bytes of SDCC1 0x12400000 (same range as q20_sdc1_resources). Only with q20_emmc=on or rw, L5 on and the SDC1 bus '
+                                         'clock running: q20_emmc_bus_alive() reads MCI_POWER, MCI_CLK, MCI_STATUS and MCI_VERSION as they are right after the handoff and '
+                                         'unmaps at once. No write'),
     ('__arm_ioremap', 'q20_sd_init'): ('0x800 bytes of SDCC3 0x12180000 (same range as q20_sdc3_resources). Only when L6 and L7 are on and after seeing the SDC3 bus clock '
                                        'running: q20_sd_bus_alive() reads MCI_POWER, MCI_CLK, MCI_STATUS, MCI_VERSION and MCI_TEST_INPUT as they are right after the handoff '
                                        'and unmaps at once. With q20_sd=debug or rw-debug one more mapping is made for q20_sd_dbg_set_ios() to read. Both are read only. '

@@ -54,3 +54,6 @@ kernel/msm8960/initramfs/test/init word:session 1
 # --- paths ---------------------------------------------------------------------------------
 # A file of the linux-firmware repository.
 THIRD-PARTY-NOTICES.md missing-path 1
+# The eMMC research names bb10/emmc-map, the BB10 tool that comes with the next pull request of
+# the internal-storage installation.
+docs/research/emmc.md missing-path 1
