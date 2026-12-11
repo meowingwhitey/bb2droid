@@ -35,7 +35,8 @@ UUE = os.path.join(HERE, 'out', 'qmi-query.uue')
 SUM = os.path.join(HERE, 'out', 'qmi-query.sha256')
 REMOTE = '/tmp/qmi-query'
 CHANNELS = ['DATA%d_CNTL' % n for n in (5, 6, 7, 8, 9, 12, 13, 14, 15, 16)]
-ITEMS = ['version', 'opmode', 'caps', 'serving', 'signal', 'card']
+ITEMS = ['version', 'opmode', 'caps', 'serving', 'signal', 'card', 'pkt', 'bearer', 'runtime', 'profiles',
+         'dataformat']
 
 
 def say(text):

@@ -9,12 +9,16 @@ bb10-sim-status.sh against a made-up PPS tree under sh, ksh and dash (those foun
 WORKDIR receives the host build and the scratch files. No phone, no Docker.
 """
 
+import hashlib
 import os
 import re
 import shutil
 import stat
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -25,7 +29,8 @@ import fake_modem  # noqa: E402
 WORK = None
 TOOL = None
 SEVEN_DIGITS = re.compile(r'\d{7}')
-ALL_ITEMS = ['version', 'opmode', 'caps', 'serving', 'signal', 'card']
+ALL_ITEMS = ['version', 'opmode', 'caps', 'serving', 'signal', 'syssel', 'sysinfo', 'siginfo', 'card', 'pkt', 'bearer', 'runtime', 'profiles',
+             'dataformat']
 
 
 def no_identifiers(test, text):
@@ -77,16 +82,18 @@ class QueryTest(unittest.TestCase):
 
     def expected_requests(self, items=ALL_ITEMS):
         seq, clients = [], {}
-        svc_of = {'version': (0, 0x21), 'opmode': (2, 0x2D), 'caps': (2, 0x20), 'serving': (3, 0x24),
-                  'signal': (3, 0x20), 'card': (11, 0x2F)}
+        svc_of = {'version': (0, [0x21]), 'opmode': (2, [0x2D]), 'caps': (2, [0x20]), 'serving': (3, [0x24]),
+                  'signal': (3, [0x20]), 'syssel': (3, [0x34]), 'sysinfo': (3, [0x4D]), 'siginfo': (3, [0x4F]),
+                  'card': (11, [0x2F]), 'pkt': (1, [0x22]), 'bearer': (1, [0x44]),
+                  'runtime': (1, [0x2D]), 'profiles': (1, [0x2A, 0x2B, 0x2B, 0x49]), 'dataformat': (0x1A, [0x21])}
         nxt = 5
         for it in items:
-            svc, msg = svc_of[it]
+            svc, msgs = svc_of[it]
             if svc and svc not in clients:
                 seq.append((0, 0, 0x22))
                 clients[svc] = nxt
                 nxt += 1
-            seq.append((svc, clients.get(svc, 0), msg))
+            seq += [(svc, clients.get(svc, 0), msg) for msg in msgs]
         seq += [(0, 0, 0x23)] * len(clients)
         return seq
 
@@ -99,12 +106,31 @@ class QueryTest(unittest.TestCase):
                      'QMIQ version service=other id=224 major=2 minor=9',
                      'QMIQ opmode mode=online hardware_restricted=no',
                      'QMIQ caps max_tx_kbps=50000 max_rx_kbps=100000 data=cs_and_ps sim=supported radios=gsm,umts,lte',
-                     'QMIQ serving registration=registered cs=attached ps=attached network=3gpp radios=lte roaming=off data_caps=11 mcc=450 mnc=5',
+                     'QMIQ serving registration=registered cs=attached ps=attached network=3gpp radios=lte roaming=off data_caps=11 mcc=1 mnc=1',
                      'QMIQ signal dbm=-85 radio=lte lte_rsrq_db=-10 lte_snr_tenth_db=120 lte_rsrp_dbm=-95',
+                     'QMIQ syssel mode=gsm,umts,lte,0x001c selection=automatic domain_pref=cs_ps',
+                     'QMIQ syssel small 0x0011=1c.00 0x0016=00 0x0018=02.00.00.00 0x001f=01.00.00.00',
+                     'QMIQ sysinfo rat=wcdma status=service true_status=service domain=cs_ps capability=cs_ps '
+                     'roaming=off forbidden=no reject=none net=00101',
+                     'QMIQ sysinfo rat=lte status=none true_status=none domain=ps capability=ps roaming=off '
+                     'forbidden=no reject_domain=ps reject_cause=15 net=00101',
+                     'QMIQ sysinfo small 0x0013=02.02.00 0x0014=00.00.00 0x0027=00.00.00.00',
+                     'QMIQ siginfo wcdma_rssi=-70 wcdma_ecio_half_db=-10 lte_rssi=-60 lte_rsrq=-9 lte_rsrp=-95 '
+                     'lte_snr_tenth_db=120',
                      'QMIQ card slots=1',
                      'QMIQ card slot=1 state=present upin=not_initialized upin_retries=3 upuk_retries=10 error=0 apps=1',
                      'QMIQ card slot=1 app=1 type=usim state=ready perso_state=0 perso_feature=0 universal_pin=no pin1=enabled_verified pin1_retries=3 puk1_retries=10 pin2=enabled_not_verified',
+                     'QMIQ pkt status=connected',
+                     'QMIQ bearer network=3gpp rat_mask=0x0040 so_mask=0x0000',
+                     'QMIQ runtime profile=2 name=internet pdp=ipv4 apn=internet.example username=set ip_family=4 '
+                     'ipv4=set ipv4_prefix=30 ipv4_gateway=set dns4_1=set dns4_2=set mtu=1500',
+                     'QMIQ profiles count=2', 'QMIQ profile type=0 index=1 name=default',
+                     'QMIQ profile type=0 index=2 name=#',
+                     'QMIQ profile_settings name=default pdp=ipv4v6 apn=internet.example auth=none username=set password=set',
+                     'QMIQ profile_settings name=default pdp=ipv4v6 apn=# auth=none username=set password=set',
+                     'QMIQ default_profile index=1', 'QMIQ dataformat qos_header=no link=raw_ip',
                      'QMIQ release service=dms id=5 result=ok', 'QMIQ release service=uim id=7 result=ok',
+                     'QMIQ release service=wds id=8 result=ok', 'QMIQ release service=wda id=9 result=ok',
                      'QMIQ RESULT rc=0 ok'):
             self.assertIn(line + '\n', out)
         self.assertIn('QMIQ skip svc=3 client=1 type=4 msg=0x0051', out)
@@ -118,7 +144,7 @@ class QueryTest(unittest.TestCase):
         rc, out, modem = self.with_modem('query', 'serving', stale=True, start_at=fake_modem.FIFO - 30)
         self.assertEqual(rc, 0, out)
         self.assertIn('QMIQ stale packets=3 skipped_bytes=5013\n', out)
-        self.assertIn('mcc=450 mnc=5', out)
+        self.assertIn('mcc=1 mnc=1', out)
 
     def test_qmi_failure(self):
         rc, out, modem = self.with_modem('query', mode='nas-fail')
@@ -174,6 +200,214 @@ class QueryTest(unittest.TestCase):
         rc, out = self.run_tool('query')
         self.assertEqual(rc, 3, out)
 
+    def run_data(self, mode, *args):
+        image = self.image()
+        env = os.path.join(self.dir, 'data.env')
+        modem = fake_modem.Modem(image, mode=mode)
+        seen = []
+
+        def watch():
+            for _ in range(400):
+                if os.path.exists(env):
+                    with open(env) as f:
+                        text = f.read()
+                    if 'STATE=up' in text and not seen:
+                        seen.append(text)
+                        with open(env + '.stop', 'w') as f:
+                            f.write('')
+                        return
+                time.sleep(0.01)
+        modem.start()
+        watcher = threading.Thread(target=watch)
+        watcher.start()
+        try:
+            rc, out = self.run_tool('data', '-o', env, '-P', '1', '-H', '8', *args)
+        finally:
+            watcher.join()
+            modem.stop()
+        self.assertIsNone(modem.error)
+        no_identifiers(self, out)
+        with open(env) as f:
+            final = f.read()
+        return rc, out, modem, (seen[0] if seen else ''), final
+
+    def test_data_binds_to_existing_call(self):
+        rc, out, modem, up, final = self.run_data('normal', '-a', 'internet.example', '-i', 'rmnet0')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('QMIQ data profile=1 apn=internet.example match=yes', out)
+        self.assertIn('QMIQ data pkt=connected was=unknown', out)
+        self.assertIn('QMIQ dataformat qos_header=no link=raw_ip', out)
+        self.assertIn('QMIQ data stop=file', out)
+        self.assertNotIn('stop_call', out)                       # BB10's call is left alone
+        sent = [m for svc, _, m in modem.requests if svc == 1]
+        self.assertNotIn(0x20, sent)
+        self.assertNotIn(0x21, sent)
+        for line in ('STATE=up', 'PORT=DATA5_CNTL', 'IFACE=rmnet0', 'MODE=bound', 'PROFILE=2', 'APN=internet.example',
+                     'FAMILY=4', 'MTU=1500', 'IPV4=10.123.45.17', 'PREFIX4=30', 'GATEWAY4=10.123.45.18',
+                     'DNS4=210.220.163.82,210.220.163.83'):
+            self.assertIn(line + '\n', up)
+        self.assertIn('STATE=down\n', final)
+        self.assertIn('QMIQ release service=wds', out)
+
+    def test_data_starts_and_stops_its_call(self):
+        rc, out, modem, up, final = self.run_data('nocall', '-p', '1', '-f', '4')
+        self.assertEqual(rc, 0, out)
+        sent = [m for svc, _, m in modem.requests if svc == 1]
+        self.assertEqual(sent[:3], [0x4D, 0x22, 0x20])
+        self.assertIn(0x21, sent)
+        self.assertIn('QMIQ data start=ok', out)
+        self.assertIn('QMIQ data stop_call result=ok', out)
+        self.assertIn('MODE=started\n', up)
+        self.assertFalse(modem.call_up)
+
+    def test_data_sync_then_start(self):
+        rc, out, modem, up, final = self.run_data('normal', '-p', '1', '-s')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(modem.requests[0], (0, 0, 0x27))
+        self.assertIn('QMIQ data sync result=ok', out)
+        self.assertIn('MODE=started\n', up)
+
+    def test_device_transport(self):
+        image = self.image()
+        sock = os.path.join(self.dir, 'dev.sock')
+        if len(sock) > 100:                      # Unix socket paths are short
+            sock = os.path.join('/tmp', 'qmiq-%d.sock' % os.getpid())
+        modem = fake_modem.DeviceModem(image, sock)
+        before = image.snapshot()
+        modem.start()
+        try:
+            rc, out = self.run_tool('query', '-d', 'unix:' + sock, 'version', 'pkt', 'runtime', 'dataformat')
+        finally:
+            modem.stop()
+        self.assertIsNone(modem.error)
+        self.assertEqual(rc, 0, out)
+        self.assertIn('QMIQ port device=unix:' + sock, out)
+        self.assertIn('QMIQ pkt status=connected', out)
+        self.assertIn('QMIQ dataformat qos_header=no link=raw_ip', out)
+        self.assertEqual(image.snapshot(), before)           # shared memory not touched
+        self.assertEqual(modem.requests[-1], (0, 0, 0x23))  # clients given back
+        no_identifiers(self, out)
+        for p in (sock, sock + '.client'):
+            if os.path.exists(p):
+                os.remove(p)
+
+    def kernel_root(self, proc=True, device=False):
+        # A folder standing for "/" of a kernel with the QMUX driver: /proc/q20_modem, and the device as the
+        # simulated one (Unix socket paths are short, hence /tmp).
+        root = tempfile.mkdtemp(prefix='qk-', dir='/tmp')
+        self.addCleanup(shutil.rmtree, root, True)
+        os.makedirs(os.path.join(root, 'proc'))
+        os.makedirs(os.path.join(root, 'dev'))
+        if proc:
+            open(os.path.join(root, 'proc', 'q20_modem'), 'w').close()
+        return root
+
+    def test_kernel_owns_channel_refuses_shared_memory(self):
+        image = self.image()
+        before = image.snapshot()
+        root = self.kernel_root()
+        for args in (['query'], ['query', '-c', 'DATA5_CNTL', 'version'], ['channels'],
+                     ['data', '-p', '1', '-o', os.path.join(self.dir, 'k.env')]):
+            rc, out = self.run_tool('--kroot', root, *args)
+            self.assertEqual(rc, 8, (args, out))
+            self.assertIn('QMIQ RESULT rc=8 kernel_owns_channel', out)
+        open(os.path.join(root, 'dev', 'smdcntl3'), 'w').close()        # any node is enough
+        os.remove(os.path.join(root, 'proc', 'q20_modem'))
+        rc, out = self.run_tool('--kroot', root, 'query', '-c', 'DATA8_CNTL', 'version')
+        self.assertEqual(rc, 8, out)
+        self.assertEqual(image.snapshot(), before)                       # shared memory never touched
+
+    def test_kernel_owns_channel_defaults_to_device(self):
+        image = self.image()
+        before = image.snapshot()
+        root = self.kernel_root()
+        modem = fake_modem.DeviceModem(image, os.path.join(root, 'dev', 'smdcntl0'))
+        modem.start()
+        try:
+            rc, out = self.run_tool('--kroot', root, 'query', 'version', 'pkt')
+        finally:
+            modem.stop()
+        self.assertIsNone(modem.error)
+        self.assertEqual(rc, 0, out)
+        self.assertIn('QMIQ port transport=device reason=kernel_owns_channel', out)
+        self.assertIn('QMIQ port device=unix:%s/dev/smdcntl0' % root, out)
+        self.assertIn('QMIQ pkt status=connected', out)
+        self.assertEqual(image.snapshot(), before)
+
+    def test_data_no_effect_backs_off(self):
+        # The modem answers "no effect" while the port's status stays disconnected: one start, then the
+        # back-off (5 s), never a start per loop.
+        image = self.image()
+        env = os.path.join(self.dir, 'noeffect.env')
+        modem = fake_modem.Modem(image, mode='noeffect')
+        modem.start()
+        try:
+            rc, out = self.run_tool('data', '-o', env, '-P', '1', '-H', '3', '-p', '1')
+        finally:
+            modem.stop()
+        self.assertIsNone(modem.error)
+        self.assertEqual(rc, 0, out)
+        starts = [m for svc, _, m in modem.requests if svc == 1 and m == 0x20]
+        self.assertEqual(len(starts), 1, out)
+        self.assertLessEqual(len([m for svc, _, m in modem.requests if svc == 1 and m == 0x22]), 6)
+        self.assertIn('QMIQ data start=no_effect', out)
+
+    def test_env_file_new_and_private(self):
+        # A link planted where the temporary copy goes is removed, not followed; the file is 0640.
+        victim = os.path.join(self.dir, 'victim')
+        with open(victim, 'w') as f:
+            f.write('keep\n')
+        env = os.path.join(self.dir, 'data.env')
+        os.symlink(victim, env + '.tmp')
+        rc, out, modem, up, final = self.run_data('normal', '-p', '1')
+        self.assertEqual(rc, 0, out)
+        with open(victim) as f:
+            self.assertEqual(f.read(), 'keep\n')
+        self.assertFalse(os.path.islink(env))
+        self.assertEqual(stat.S_IMODE(os.stat(env).st_mode) & 0o137, 0)       # no group write, nothing for others
+        self.assertIn('STATE=down\n', final)
+
+    def test_mode_power_cycle_only(self):
+        for word, pref in (('lte', 0x10), ('auto', 0x1C)):
+            rc, out, modem = self.with_modem('mode', word)
+            self.assertEqual(rc, 0, out)
+            # exactly the mode preference and change duration 0x00 (until the next power cycle)
+            self.assertEqual(modem.mode_requests, [bytes([0x11, 2, 0, pref, 0, 0x17, 1, 0, 0])])
+            self.assertIn('QMIQ mode set=ok pref=0x%04x duration=power_cycle\n' % pref, out)
+            self.assertIn('QMIQ syssel mode=gsm,umts,lte,0x001c', out)
+            self.assertEqual([m for s, c, m in modem.requests if s == 3], [0x33, 0x34])
+        for args in (['mode'], ['mode', 'gsm'], ['mode', 'lte', 'extra'], ['mode', '-c', 'DIAG', 'lte'],
+                     ['query', 'mode']):
+            rc, out = self.run_tool(*args)
+            self.assertEqual(rc, 2, (args, out))
+
+    def test_radio_low_power_and_online_only(self):
+        for word, mode, name in (('lpm', 1, 'low_power'), ('online', 0, 'online')):
+            rc, out, modem = self.with_modem('radio', word)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(modem.mode_requests, [bytes([0x01, 1, 0, mode])])
+            self.assertIn('QMIQ radio set=ok mode=%s\n' % name, out)
+            self.assertEqual([m for s, c, m in modem.requests if s == 2], [0x2E, 0x2D])
+        for args in (['radio'], ['radio', 'offline'], ['radio', 'reset'], ['radio', 'lpm', 'x'], ['query', 'radio']):
+            rc, out = self.run_tool(*args)
+            self.assertEqual(rc, 2, (args, out))
+
+    def test_watch_prints_changes_only(self):
+        rc, out, modem = self.with_modem('watch', '-n', '3', '-i', '100')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([m for s, c, m in modem.requests if s == 3], [0x4D] * 3)
+        lines = [l for l in out.splitlines() if l.startswith('QMIQ sysinfo rat=')]
+        self.assertEqual(len(lines), 2, out)
+        self.assertTrue(lines[1].endswith('reject_domain=ps reject_cause=15 net=00101'), lines)
+        for args in (['watch', '-n', '0'], ['watch', '-n', '601'], ['watch', '-i', '50'], ['watch', 'x']):
+            rc, out = self.run_tool(*args)
+            self.assertEqual(rc, 2, (args, out))
+
+    def test_query_cannot_send_data_messages(self):
+        for item in ('start', 'stop', 'sync'):
+            rc, out = self.run_tool('query', item)
+            self.assertEqual(rc, 2)
+
     def test_refusal(self):
         image = self.image()
         before = image.snapshot()
@@ -200,23 +434,27 @@ class QueryTest(unittest.TestCase):
         self.assertEqual(len(re.findall(r'\bwr32\(', body)), 3)                  # definition, two writers
         self.assertEqual(len(re.findall(r'IPC_MODEM_SMD', body)), 2)             # define, notify_modem
         allow = re.search(r'ALLOW\[\] = \{(.*?)\};', body, re.S).group(1)
-        self.assertEqual(len(re.findall(r'\{ SVC_', allow)), 8)
-        self.assertEqual(re.findall(r'#define (?:CTL|DMS|NAS|UIM)_\w+ (0x\w+)', body),
-                         ['0x0021', '0x0022', '0x0023', '0x0020', '0x002D', '0x0020', '0x0024', '0x002F'])
+        self.assertEqual(len(re.findall(r'\{ SVC_', allow)), 18)
+        # Only questions: no start or stop network, no profile create, modify or delete, no
+        # set data format, no NV or settings write.
+        self.assertEqual(re.findall(r'#define (?:CTL|DMS|NAS|UIM|WDS|WDA)_\w+ (0x\w+)', body),
+                         ['0x0021', '0x0022', '0x0023', '0x0020', '0x002D', '0x0020', '0x0024', '0x0034',
+                          '0x004D', '0x004F', '0x002F',
+                          '0x0022', '0x002A', '0x002B', '0x002D', '0x0044', '0x0049', '0x0021'])
 
 
 PPS_OBJECTS = {
     'services/cellular/radioctrl/status_public': [
         '@status_public', 'power_status::radio_on_sim_on', 'network_technology::lte',
         'network_service::full', 'num_bars:n:4', 'rssi:n:-85', 'roaming:b:false',
-        'serving_network:json:{"mcc":"450","mnc":"05","lte_cell_id":"CELL"}',
+        'serving_network:json:{"mcc":"001","mnc":"01","lte_cell_id":"CELL"}',
         'network_name::Example Operator'],
     'services/cellular/radioctrl/status_private': [
         '@status_private', 'imei::IMEI', 'esn::ESN', 'msisdn::PHONE', 'data_sid:n:12',
         'device_id::A1PHONE'],
     'services/cellular/uicc/card0/status_public': [
         '@status_public', 'uicc_state::ready', 'card_type::usim', 'pin1_state::enabled_verified',
-        'pin1_retries:n:3', 'iccid::ICCID', 'imsi_hplmn::45005', 'gid1::0F'],
+        'pin1_retries:n:3', 'iccid::ICCID', 'imsi_hplmn::00101', 'gid1::0F'],
     'services/cellular/uicc/card0/status_private': [
         '@status_private', 'imsi::IMSI', 'details:json:{"spn":"Example","msin":"PHONE","x":[1,2]}'],
     'services/cds/cnice/status': [
@@ -226,6 +464,135 @@ PPS_OBJECTS = {
     'system/modem/controlStatus': ['@controlStatus', 'state::online', 'resets:n:0'],
     'services/cellular/radioctrl/control': ['@control', 'secret::do-not-read'],
 }
+
+
+STUBS = {
+    # The phone's commands the script uses, as far as the test needs them. Each logs its arguments.
+    'sha256sum': 'exec python3 -c "import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],\'rb\').read()).hexdigest(), sys.argv[1])" "$1"',
+    'stat': '[ -n "$STUB_GID" ] && echo "$STUB_GID" || exit 1',
+    'chown': 'echo "chown $*" >> "$STUB_LOG"',
+    'am': 'echo "am $*" >> "$STUB_LOG"',
+    'setprop': 'echo "setprop $*" >> "$STUB_LOG"; [ -n "$STUB_FREE" ] && rmdir "$STUB_FREE" && : > "$STUB_FREE"; exit 0',
+    # (the link-layer address is put together at run time: no address-shaped text in the source)
+    'ip': ('case "$*" in *link*) echo "5: rmnet0: <POINTOPOINT,UP> mtu 1500 qdisc pfifo_fast state UNKNOWN '
+           'link/ether %s brd %s";; *addr*) echo "5: rmnet0    inet 10.123.45.17/30 '
+           'brd 10.123.45.19 scope global rmnet0";; esac') % (':'.join(['12', '34', '56', '78', '9a', 'bc']),
+                                                                ':'.join(['ff'] * 6)),
+}
+FAKE_QMI_QUERY = """#!/bin/sh
+echo "qmi-query $*" >> "$STUB_LOG"
+while [ $# -gt 0 ]; do [ "$1" = -o ] && env=$2; shift; done
+printf 'STATE=up\\nIPV4=10.123.45.17\\nPREFIX4=30\\n' > "$env"
+echo 'QMIQ RESULT rc=0 ok'
+"""
+
+
+class DataScriptTest(unittest.TestCase):
+    """modem-data.sh on the computer with the phone's commands stubbed."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix='mds-', dir='/tmp')
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        stubs = os.path.join(self.dir, 'stubs')
+        os.makedirs(stubs)
+        for name, body in STUBS.items():
+            path = os.path.join(stubs, name)
+            with open(path, 'w') as f:
+                f.write('#!/bin/sh\n' + body + '\n')
+            os.chmod(path, 0o755)
+        self.src = os.path.join(self.dir, 'qmi-query')
+        with open(self.src, 'w') as f:
+            f.write(FAKE_QMI_QUERY)
+        os.chmod(self.src, 0o755)
+        with open(self.src, 'rb') as f:
+            self.sha = hashlib.sha256(f.read()).hexdigest()
+        self.log = os.path.join(self.dir, 'stub.log')
+        self.dev = os.path.join(self.dir, 'smdcntl0')
+        self.envdir = os.path.join(self.dir, 'modem')
+        self.bin = os.path.join(self.dir, 'modem-bin')
+        self.env = dict(os.environ, PATH=stubs + os.pathsep + os.environ['PATH'], STUB_LOG=self.log,
+                        QMI_BIN_DIR=self.bin, QMI_DATA_ENV=os.path.join(self.envdir, 'qmi-data.env'),
+                        QMI_DEVICE=self.dev, STUB_GID='10123')
+
+    def sh(self, *args, **extra):
+        env = dict(self.env, **extra)
+        p = subprocess.run(['sh', os.path.join(TOP, 'modem-data.sh')] + list(args), stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, env=env, timeout=60)
+        return p.returncode, p.stdout.decode()
+
+    def logged(self):
+        if not os.path.exists(self.log):
+            return ''
+        with open(self.log) as f:
+            return f.read()
+
+    def wait_env(self):
+        for _ in range(100):
+            if os.path.exists(self.env['QMI_DATA_ENV']):
+                return
+            time.sleep(0.05)
+
+    def test_install_checks_the_copy(self):
+        rc, out = self.sh('install', '0' * 64, self.src)
+        self.assertEqual(rc, 1, out)
+        self.assertIn('sha256 differs', out)
+        self.assertFalse(os.path.exists(os.path.join(self.bin, 'qmi-query')))
+        rc, out = self.sh('install', 'not-a-hash', self.src)
+        self.assertEqual(rc, 1, out)
+        rc, out = self.sh('install', self.sha, self.src)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(stat.S_IMODE(os.stat(self.bin).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.bin, 'qmi-query')).st_mode), 0o700)
+
+    def test_start_needs_the_installed_program(self):
+        rc, out = self.sh('start')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('not installed', out)
+        self.sh('install', self.sha, self.src)
+        with open(os.path.join(self.bin, 'qmi-query'), 'a') as f:
+            f.write('# changed\n')
+        rc, out = self.sh('start')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('differs from the installed one', out)
+        self.assertNotIn('qmi-query', self.logged())
+
+    def test_start_uses_the_device_and_refuses_when_busy(self):
+        self.sh('install', self.sha, self.src)
+        os.makedirs(self.dev)                    # cannot be opened: stands for a device rild holds
+        rc, out = self.sh('start')               # no APN or profile: there is no default
+        self.assertEqual(rc, 1, out)
+        self.assertIn('usage: start', out)
+        rc, out = self.sh('start', '-a', 'internet.example', '-i', 'rmnet0')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('is busy', out)
+        self.assertNotIn('qmi-query', self.logged())
+        self.assertNotIn('setprop', self.logged())
+        rc, out = self.sh('start', '--stop-rild', '-a', 'internet.example', '-i', 'rmnet0',
+                          STUB_FREE=self.dev)    # stopping rild frees it
+        self.assertEqual(rc, 0, out)
+        self.wait_env()
+        log = self.logged()
+        self.assertIn('setprop ctl.stop vendor.ril-daemon', log)
+        self.assertIn('qmi-query data -o %s -d %s -a internet.example -i rmnet0' % (self.env['QMI_DATA_ENV'], self.dev), log)
+        mode = stat.S_IMODE(os.stat(self.envdir).st_mode)
+        self.assertEqual(mode & 0o777, 0o750)
+        if sys.platform.startswith('linux'):     # BSD drops set-group-ID for a group one is not in
+            self.assertTrue(mode & stat.S_ISGID)
+        self.assertIn('chown 0:10123 %s' % self.envdir, log)
+
+    def test_start_without_device_and_status_without_addresses(self):
+        self.sh('install', self.sha, self.src)
+        rc, out = self.sh('start', '-p', '1')
+        self.assertEqual(rc, 0, out)
+        self.wait_env()
+        self.assertIn('qmi-query data -o %s -p 1' % self.env['QMI_DATA_ENV'], self.logged())
+        rc, out = self.sh('status')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('MODEMDATA ipv4=set prefix4=30', out)
+        self.assertIn('MODEMDATA addr ipv4 set /30', out)
+        self.assertIn('MODEMDATA link 5: rmnet0: <POINTOPOINT,UP> mtu 1500', out)
+        for part in ('10.123', '10.x', 'brd', '12:34:56', 'ff:ff'):
+            self.assertNotIn(part, out)
 
 
 class PpsTest(unittest.TestCase):
@@ -278,7 +645,7 @@ class PpsTest(unittest.TestCase):
             self.assertEqual(rc, 0, out)
             for line in ('services/cellular/radioctrl/status_public power_status=radio_on_sim_on',
                          'services/cellular/radioctrl/status_public rssi=-85',
-                         'services/cellular/radioctrl/status_public serving_network.mcc=450',
+                         'services/cellular/radioctrl/status_public serving_network.mcc=001',
                          'services/cellular/radioctrl/status_public serving_network.lte_cell_id=#',
                          'services/cellular/radioctrl/status_public network_name=Example Operator',
                          'services/cellular/radioctrl/status_private imei=#',

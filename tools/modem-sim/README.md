@@ -11,8 +11,9 @@ questions after the handoff, on the control channel BB10 used?
 | File | Purpose |
 |---|---|
 | `bb10-sim-status.sh` | Runs on BB10 as root. Reads the PPS status objects of BB10's radio stack and prints state words and small numbers only. Read-only |
-| `qmi-query.c` | A static ARM Linux program (no C library) for the root shell of the test kernel. `channels` reads the state of the QMUX control channels in shared memory, read-only. `query` sends up to six fixed status questions to the modem and prints the answers, masked. **`query` writes to a modem channel: run it only with the maintainer's approval** |
+| `qmi-query.c` | A static ARM Linux program (no C library) for the root shell of the test kernel. `channels` reads the state of the QMUX control channels in shared memory, read-only. `query` sends fixed status questions to the modem and prints the answers, masked; `data` binds to or starts a data call; `mode` and `radio` change the mode preference or the operating mode until the modem's next start; `watch` follows the system information. **Every command but `channels` writes to a modem channel: run it only with the maintainer's approval** |
 | `build.sh` | Builds `out/qmi-query` (NDK r23c, twice, compared byte for byte) and `out/qmi-query.uue` |
+| `modem-data.sh` | Android root shell: runs `qmi-query data` in the background, shows its state, a netd stop-gap network and a ping test |
 | `serial-query.py` | Copies `qmi-query` to the test shell over the USB serial port, checks it, runs `channels`, and runs a `query` line only when given with `--approved` |
 | `hosttest/` | Host test: a simulated modem, a made-up PPS tree, static checks |
 
@@ -29,9 +30,11 @@ modem, no SMS. Every printed value is a word or a number of at most six digits.
   whose name says identifier, number, address, location or secret (the list is in the script's
   header) always prints `#`. JSON values are split into their `"key":value` pairs under the same
   rules. Raw objects are never printed.
-- `qmi-query` never prints text that came from the modem. Enumerations print as words of the
-  program, numbers above 999999 print as `#`, the operator name, cell and area codes, the SIM
-  application identifier and the version addendum are not decoded at all, and packets that are
+- `qmi-query` prints no free text from the modem except APN and profile names that are plain
+  words (else `#`). Enumerations print as words of the program, numbers above 999999 print as `#`,
+  addresses never, not even in part (only `set` or `none`, and prefix lengths), user names and passwords only as `set` or
+  `empty`; the operator name, cell and area codes, the SIM application identifier and the version
+  addendum are not decoded at all, and packets that are
   not the expected answer (indications for the clients BB10 had) print only their service,
   client, message number and length.
 
@@ -48,10 +51,10 @@ Raw output is still to be read before it is shared.
 ```
 
 POSIX sh for BB10's ksh; it uses `echo`, `cat`, `ls`, `awk` and `sleep` only and writes nothing.
-The objects and their publishers come from the radio file system's PPS configuration
-(`/radio/etc/pps.conf`) and the strings of the radio daemons:
+The objects and their publishers are those of the radio file system's PPS configuration
+(`/radio/etc/pps.conf`):
 
-| Object under `/pps` | Publisher | Expected content (from strings, not yet seen on the phone) |
+| Object under `/pps` | Publisher | Expected content |
 |---|---|---|
 | `services/cellular/radioctrl/status_public`, `status_private`, `status_cell_public`, `status_cell_private` | `cellular-control` | power (`radio_off_sim_off`, `radio_off_sim_on`, `radio_on_sim_on`), network technology and service, serving network (MCC, MNC), signal bars and RSSI, roaming, network name, data connection, cell search |
 | `services/cellular/uicc/card0/status_public`, `status_private`, `status_ons` | `cellular-services` | SIM card and application state, PIN state, operator name display |
@@ -79,7 +82,7 @@ QMUX header) and QMI.
 
 ```
 qmi-query channels
-qmi-query query [-c DATAn_CNTL] [-t ms] [version] [opmode] [caps] [serving] [signal] [card]
+qmi-query query [-c DATAn_CNTL | -d /dev/smdcntlN] [-t ms] [ITEM...]
 ```
 
 | Item | QMI request | Printed |
@@ -89,9 +92,49 @@ qmi-query query [-c DATAn_CNTL] [-t ms] [version] [opmode] [caps] [serving] [sig
 | `caps` | DMS get device capabilities (0x0020) | maximum rates in kbit/s, CS/PS capability, SIM support, radio interfaces |
 | `serving` | NAS get serving system (0x0024) | registration, CS and PS attach, 3GPP or 3GPP2, radio interfaces, roaming, data capabilities, MCC and MNC; the list of the other TLVs (type and length only) |
 | `signal` | NAS get signal strength (0x0020) | dBm and radio interface; LTE RSRQ, SNR, RSRP |
+| `syssel` | NAS get system selection preference (0x0034) | mode preference (GSM, UMTS, LTE, ...), network selection, service domain preference; the other small TLVs as hex |
+| `sysinfo` | NAS get system information (0x004D) | per GSM, WCDMA and LTE: service status, domain, capability, roaming, forbidden, registration reject domain and cause, the network code (MCC and MNC digits); the location fields are never read |
+| `siginfo` | NAS get signal information (0x004F) | GSM RSSI; WCDMA RSSI and Ec/Io; LTE RSSI, RSRQ, RSRP, SNR |
 | `card` | UIM get card status (0x002F) | slots, card state, UPIN state and retries, per application: type, state, personalisation state, PIN1/PIN2 state, PIN1/PUK1 retries |
+| `pkt` | WDS get packet service status (0x0022) | the call on this port: disconnected, connected, ... |
+| `bearer` | WDS get current data bearer (0x0044) | 3GPP or 3GPP2, RAT mask |
+| `runtime` | WDS get runtime settings (0x002D) | profile, PDP type, APN, authentication, IP family, IPv4 as `set` and prefix, gateway set or not, DNS as `set`, IPv6 first 16 bits and prefix, MTU; user name and password only as `set`/`empty` |
+| `profiles` | WDS profile list (0x002A), settings of each (0x002B), default profile number (0x0049) | per 3GPP profile: index, name, PDP type, APN, authentication, user name/password `set`/`empty` |
+| `dataformat` | WDA get data format (0x0021) | link protocol (`802.3`, `raw_ip`), QoS header, aggregation |
 
-Default: all six, channel `DATA5_CNTL`, 3000 ms per answer (`-t` 200 to 10000). Output lines
+Default: all items, channel `DATA5_CNTL`, 3000 ms per answer (`-t` 200 to 10000). APN and profile
+names print only when they are plain words (letters, digits, `.`, `_`, `-`, at most 40 characters,
+no run of seven digits), else `#`. `-d /dev/smdcntlN` uses the kernel's QMUX device
+(`CONFIG_Q20_MODEM`, boot word `q20_modem=cntl`: one QMUX message per `write` and per `read`)
+instead of shared memory. When `/proc/q20_modem` or any `/dev/smdcntlN` exists (checked with
+`access()`, never opened), the kernel owns the channels: `/dev/mem` is refused (`channels`, `query`
+and `data` with `-c` end with rc 8 `kernel_owns_channel`) and `/dev/smdcntl0` is the default
+(`QMIQ port transport=device reason=kernel_owns_channel`).
+
+### data
+
+```
+qmi-query data [-c DATAn_CNTL | -d /dev/smdcntlN] (-p N | -a APN) [-f 4|6] [-i IFACE] [-o ENV]
+               [-l auto|keep|ip|ethernet] [-s] [-H seconds] [-P seconds] [-t ms]
+```
+
+Binds to the data call already up on the port (BB10's), or starts one on the profile (`-p`, or the
+3GPP profile whose APN is `-a`); writes the call's settings to `ENV` (a plain name in
+`/data/local/modem/`, default `/data/local/modem/qmi-data.env`; written through a temporary copy that
+is removed first and created new, never through a link, mode 0640: `STATE`, `PORT`, `IFACE`, `MODE` bound/started, `PROFILE`, `APN`,
+`FAMILY`, `MTU`, `IPV4`, `PREFIX4`, `GATEWAY4`, `DNS4`, `IPV6`, `PREFIX6`, `GATEWAY6`, `DNS6`; real
+addresses, they stay on the phone); with `-i` sets up the interface (link protocol and QoS header
+from the WDA data format with `-l auto`, address, netmask, MTU, up); polls the packet status every
+`-P` s (10) and starts a call when none is up (after a failure or a "no effect" answer, the next
+try waits 5 s, doubling to 60 s); ends on `ENV.stop` or after `-H` s, stopping only a
+call it started. `-s` sends CTL sync first (releases every client of the port, so BB10's call
+drops). The messages that change the call (CTL sync, WDS start, stop, set IP family) are accepted
+only by `data`. `modem-data.sh` runs it on the Android root shell (`install SHA256 [FILE]`: the program
+copied into `/data/local/modem-bin`, root 0700, only if the copy's SHA-256 is the one given;
+`start [--stop-rild] OPTIONS`: `data`'s options, `-a APN` (the carrier's) or `-p N` required, no default; the installed copy only, after the same check, with `-d /dev/smdcntl0` when the
+node exists, refused while the device is busy (rild) unless `--stop-rild`; the settings folder root's,
+2750, group the Android-side app's; `status` without any address, `netd-up`, `netd-down`, `ping`,
+`stop`). Output lines
 start with `QMIQ`; the last is `QMIQ RESULT rc=<n> <word>`:
 
 | rc | Word | Meaning |
@@ -103,9 +146,28 @@ start with `QMIQ`; the last is `QMIQ RESULT rc=<n> <word>`:
 | 5 | `channel_not_open` | one half of the channel is not `opened`; nothing written |
 | 6 | `desync`, `desync_before_first_question`, `indexes_out_of_range` | the modem's half holds something that is not a packet; no question sent |
 | 7 | `no_answer` | the modem did not answer in time |
-| 8 | `refused` | a message not on the allow-list (only reachable in the host build's test) |
+| 8 | `refused`, `kernel_owns_channel` | a message not on the allow-list (only reachable in the host build's test); `/dev/mem` while the kernel owns the channels, or no `/dev/smdcntl0` then |
 | 9 | `no_room` | the FIFO toward the modem is full |
 | 10 | `qmi_failure` | an answer carried a QMI error (printed as `result=failure error=<n>`) or could not be decoded |
+
+### mode, radio, watch
+
+```
+qmi-query mode [-c DATAn_CNTL | -d /dev/smdcntlN] lte|auto
+qmi-query radio [-c DATAn_CNTL | -d /dev/smdcntlN] lpm|online
+qmi-query watch [-c DATAn_CNTL | -d /dev/smdcntlN] [-n N] [-i ms]
+```
+
+For radio tests, for example whether the network gives LTE and why it refuses it. `mode` sends
+NAS set system selection preference with the mode preference alone (`lte`: LTE only; `auto`: GSM,
+UMTS and LTE) and the change duration "until the next power cycle", then prints the preference it
+reads back (a `syssel` line). `radio` sends DMS set operating mode, low power (`lpm`, airplane
+mode) or `online`, then prints the operating mode it reads back. Through the kernel's device both
+need the boot word `q20_modem_allow=mode`; the kernel refuses them otherwise. Neither changes
+anything that survives a modem restart: the modem writes neither setting to its own settings.
+`watch` asks NAS get system information every `-i` ms (100 to 5000, default 200), `-n` times (1 to
+600, default 150), and prints a technology's `sysinfo` line, after a `watch ms=` line with the time,
+whenever it changed: service, domain, reject cause and network code, as the registration goes on.
 
 ### What `query` writes
 
@@ -165,7 +227,3 @@ that every client ID is given back, that no byte outside the channel's own field
 `bb10-sim-status.sh` runs under sh, ksh and dash against a made-up PPS tree.
 
 Limits: the simulated modem follows `smd.c` and the public QMI message layouts, not the phone.
-On the phone, unknown until the first approved run: whether the modem answers a new client on a
-port whose previous owner vanished, whether its QMUX frames on SMD carry the `0x01` interface
-byte as on USB (expected; the program checks it and reports `skip ... frame=not_qmux` otherwise),
-and which services the port offers.

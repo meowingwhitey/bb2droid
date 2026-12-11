@@ -158,7 +158,7 @@ rssi:n:-85
 card_state::ready
 count::12345678
 name::ABC1234567
-blob:json:{\"state\":\"ok\",\"id\":\"123456789\",\"bars\":3}" | awk -v obj=t "$MASK" | awk '{print $3}' | tr '\n' ' ')
+blob:json:{\"state\":\"ok\",\"id\":\"123456789\",\"bars\":3}" | awk -v obj=t "$MASK" | awk '{printf "%s ", $3}')
 	if [ "$t" = "imsi=# rssi=-85 card_state=ready count=# name=# blob.state=ok blob.id=# blob.bars=3 attributes=6 " ]; then
 		say "check awk self-test ok"
 	else
