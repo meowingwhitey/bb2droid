@@ -53,7 +53,6 @@
 #include "torch.h"
 
 #define Q20_MAX_CAMERAS 2
-#define Q20_TORCH_ORIENTATION 90
 
 /* -------------------------------------------------------------------- state */
 
@@ -106,10 +105,12 @@ struct sensor_facts {
 };
 
 static const struct sensor_facts k_rear = {
-    Q20_CARD_REAR, CAMERA_FACING_BACK, 90, 3.674f, 2.2f, 3.5f, 10.0f, 0.5f, 0, 64, "BlackBerry Classic",
+    Q20_CARD_REAR, CAMERA_FACING_BACK, Q20_REAR_ORIENTATION, 3.674f, 2.2f, 3.5f, 10.0f, 0.5f, 0, 64,
+    "BlackBerry Classic",
 };
 static const struct sensor_facts k_front = {
-    Q20_CARD_FRONT, CAMERA_FACING_FRONT, 270, 2.821f, 2.8f, 1.9f, 0.0f, 0.0f, 1, 42, "BlackBerry Classic",
+    Q20_CARD_FRONT, CAMERA_FACING_FRONT, Q20_FRONT_ORIENTATION, 2.821f, 2.8f, 1.9f, 0.0f, 0.0f, 1, 42,
+    "BlackBerry Classic",
 };
 
 static int add_capture_camera(const struct sensor_facts *f, int has_flash)
@@ -203,7 +204,7 @@ static void setup(void)
             memset(cam, 0, sizeof(*cam));
             cam->id = g_ncams;
             cam->facing = CAMERA_FACING_BACK;
-            cam->orientation = Q20_TORCH_ORIENTATION;
+            cam->orientation = Q20_REAR_ORIENTATION;
             cam->has_flash = 1;
             cam->resource_cost = 100;
             cam->chars = q20_meta_torch_only();

@@ -1,0 +1,301 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ARM: msm: Q20: camera: bounded CMA allocations, no walk after
+ a stop
+
+After a preview stream of the rear camera stopped, the camera HAL freed
+the four 1640x926 buffers and asked for buffers of the 3280x1852 mode
+(1983 pages each).  q20_cap_mem_alloc() takes each from the default CMA
+area with dma_alloc_from_contiguous() and align 0.  The first free range,
+where the preview buffers had been, held a page that alloc_contig_range()
+could not free, so the try failed in test_pages_isolated().  This
+version of dma_alloc_from_contiguous() then tries again one alignment
+step further on, here one page, and at the end of the area searches the
+whole area twice more after a 100 ms sleep.  Every try isolates the
+pageblocks around the range (three 4 MiB blocks), drains every CPU's
+lists, migrates what it can and puts the pageblocks back.  The phone
+logged 311 failed tries one page apart in 2 s, the call had not
+returned when it panicked 66 s later, and lowmem had run out on the
+way: the Normal zone's free counter read 0 while its free lists held
+565 MB.
+
+drivers/base/dma-contiguous.c: dma_alloc_from_contiguous_tries(), the
+same allocation with bounded effort.  After a busy range the next try
+starts behind the whole range; after the given number of busy ranges it
+gives up, without sleeping and searching again, and says why it failed.
+dma_alloc_from_contiguous() is unchanged.
+
+mm/page_alloc.c: free_one_page() reads the pageblock's migrate type
+again under zone->lock.  Its callers read it without the lock, and in
+this tree every order-0 free of a CMA page goes through it.  A page
+freed while its pageblock was being isolated went to the CMA list of the
+isolated block and took the block's isolated free buddies along when it
+merged: they could then be allocated inside the range being taken (so
+the test failed again) and were counted out of NR_FREE_PAGES a second
+time.  A page freed while its pageblock was being put back stayed on the
+isolate list, uncounted and unusable.  Linux 3.18 closed the same race
+("mm/page_alloc: fix incorrect isolation behavior by rechecking
+migratetype").
+
+board-q20-camera-capture.c: q20_cap_mem_alloc() uses the bounded variant
+with three tries and logs one rate-limited line with the size and the
+result when it fails, and a V4L2 allocation first frees an idle
+test-node frame.  The HAL then gets ENOMEM from REQBUFS (it tries again
+with one buffer fewer, down to two) instead of a call that does not
+return.
+---
+ arch/arm/mach-msm/board-q20-camera-capture.c | 32 +++++++-
+ drivers/base/dma-contiguous.c                | 84 ++++++++++++++++----
+ include/linux/dma-contiguous.h               | 13 +++
+ mm/page_alloc.c                              |  9 +++
+ 4 files changed, 120 insertions(+), 18 deletions(-)
+
+diff --git a/arch/arm/mach-msm/board-q20-camera-capture.c b/arch/arm/mach-msm/board-q20-camera-capture.c
+index 710134b..01e4827 100644
+--- a/arch/arm/mach-msm/board-q20-camera-capture.c
++++ b/arch/arm/mach-msm/board-q20-camera-capture.c
+@@ -54,7 +54,9 @@
+  * reboot and an error power down; the panic notifier (before board-q20-
+  * camera.c's) masks the VFE, halts its bus and powers the CSIPHY down.  Memory: the
+  * kernel's default CMA area, only while buffers exist (preview 4 x 1.8 MiB,
+- * a still 2 x 9.6 MiB, a test-node frame 1 x 1.8..9.6 MiB).
++ * a still 2 x 9.6 MiB, a test-node frame 1 x 1.8..9.6 MiB); an allocation
++ * tries at most Q20_CAP_CMA_TRIES ranges, then fails, and V4L2 buffers
++ * replace an idle test-node frame.
+  *
+  * The camera HAL uses the node through V4L2 alone; /proc/q20_cam_cap
+  * serves the tests on the phone.
+@@ -1395,6 +1397,10 @@ static void q20_cap_vcm_park(const struct q20_cap_sensor *s)
+ /* Memory: contiguous blocks from the default CMA area, cached             */
+ /* ======================================================================== */
+ 
++#define Q20_CAP_CMA_TRIES	3	/* busy CMA ranges before an allocation fails */
++
++static DEFINE_RATELIMIT_STATE(q20_cap_mem_rs, 5 * HZ, 1);
++
+ static void q20_cap_mem_free(struct q20_cap_mem *m)
+ {
+ 	if (!m)
+@@ -1408,6 +1414,7 @@ static struct q20_cap_mem *q20_cap_mem_alloc(size_t size)
+ {
+ 	struct q20_cap_mem *m;
+ 	int count = PAGE_ALIGN(size) >> PAGE_SHIFT;
++	int err;
+ 
+ 	if (!size || ((unsigned long)(atomic_read(&q20_cap.mem_pages) + count) << PAGE_SHIFT) > Q20_CAP_MEM_MAX) {
+ 		q20_cap_note("memory: %zu bytes refused (%d pages in use, limit %d bytes)", size,
+@@ -1417,9 +1424,19 @@ static struct q20_cap_mem *q20_cap_mem_alloc(size_t size)
+ 	m = kzalloc(sizeof(*m), GFP_KERNEL);
+ 	if (!m)
+ 		return NULL;
+-	m->pfn = dma_alloc_from_contiguous(&q20_cap.pdev->dev, count, 0);
++	/*
++	 * Bounded: dma_alloc_from_contiguous() with align 0 tries again one page
++	 * further on after each busy range, over the whole area and three times,
++	 * and every try isolates pageblocks, migrates and drains all CPUs.  One
++	 * page in the way that cannot be migrated kept it going for over a
++	 * minute after a stop, until lowmem ran out.
++	 */
++	m->pfn = dma_alloc_from_contiguous_tries(&q20_cap.pdev->dev, count, 0, Q20_CAP_CMA_TRIES, &err);
+ 	if (!m->pfn) {
+-		q20_cap_note("memory: no %d contiguous pages in the CMA area", count);
++		if (__ratelimit(&q20_cap_mem_rs))
++			q20_cap_note("memory: %zu bytes (%d pages) not allocated from the CMA area: %d (%s)",
++				     size, count, err, err == -EBUSY ? "every range tried was busy" :
++				     err == -ENOMEM ? "no free range that large" : "error");
+ 		kfree(m);
+ 		return NULL;
+ 	}
+@@ -1462,8 +1479,15 @@ static void q20_cap_vb2_put(void *p)
+ 
+ static void *q20_cap_vb2_alloc(void *ctx, unsigned long size)
+ {
+-	struct q20_cap_mem *m = q20_cap_mem_alloc(size);
++	struct q20_cap_mem *m;
+ 
++	/* (q20_cap.lock held: REQBUFS) an idle test-node frame goes before new blocks are taken */
++	if (q20_cap.grab && q20_cap.user != Q20_CAP_GRAB) {
++		q20_cap_note("memory: test-node frame (%zu bytes) freed for V4L2 buffers", q20_cap.grab->size);
++		q20_cap_mem_free(q20_cap.grab);
++		q20_cap.grab = NULL;
++	}
++	m = q20_cap_mem_alloc(size);
+ 	if (!m)
+ 		return ERR_PTR(-ENOMEM);
+ 	m->handler.refcount = &m->refcount;
+diff --git a/drivers/base/dma-contiguous.c b/drivers/base/dma-contiguous.c
+index b50784c..0da1d47 100644
+--- a/drivers/base/dma-contiguous.c
++++ b/drivers/base/dma-contiguous.c
+@@ -574,19 +574,17 @@ static void clear_cma_bitmap(struct cma *cma, unsigned long pfn, int count)
+ 	mutex_unlock(&cma->lock);
+ }
+ 
+-/**
+- * dma_alloc_from_contiguous() - allocate pages from contiguous area
+- * @dev:   Pointer to device for which the allocation is performed.
+- * @count: Requested number of pages.
+- * @align: Requested alignment of pages (in PAGE_SIZE order).
+- *
+- * This function allocates memory buffer for specified device. It uses
+- * device specific contiguous memory area if available or the default
+- * global one. Requires architecture specific get_dev_cma_area() helper
+- * function.
++/*
++ * max_busy 0: on a busy range, move on by one alignment step, and search the
++ * whole area twice more after a sleep.  max_busy > 0: move on behind the
++ * whole busy range, give up after max_busy busy ranges, never sleep or search
++ * again.  *err: 0, -ENOMEM (no free range that large in the area), -EBUSY
++ * (every range tried was busy) or the error of alloc_contig_range().
+  */
+-unsigned long dma_alloc_from_contiguous(struct device *dev, size_t count,
+-				       unsigned int align)
++static unsigned long __dma_alloc_from_contiguous(struct device *dev,
++						 size_t count,
++						 unsigned int align,
++						 int max_busy, int *err)
+ {
+ 	unsigned long mask, pfn = 0, pageno, start = 0;
+ 	struct cma *cma = dev_get_cma_area(dev);
+@@ -594,6 +592,7 @@ unsigned long dma_alloc_from_contiguous(struct device *dev, size_t count,
+ 	int tries = 0;
+ 	int retry_after_sleep = 0;
+ 
++	*err = -ENOMEM;
+ 	if (!cma || !cma->count)
+ 		return 0;
+ 
+@@ -614,7 +613,7 @@ unsigned long dma_alloc_from_contiguous(struct device *dev, size_t count,
+ 		pageno = bitmap_find_next_zero_area(cma->bitmap, cma->count,
+ 						    start, count, mask);
+ 		if (pageno >= cma->count) {
+-			if (retry_after_sleep < 2) {
++			if (!max_busy && retry_after_sleep < 2) {
+ 				pfn = 0;
+ 				start = 0;
+ 				pr_debug("%s: Memory range busy,"
+@@ -662,14 +661,71 @@ unsigned long dma_alloc_from_contiguous(struct device *dev, size_t count,
+ 
+ 		pr_debug("%s(): memory range at %p is busy, retrying\n",
+ 			 __func__, pfn_to_page(pfn));
++		if (max_busy && tries >= max_busy) {
++			pfn = 0;
++			break;
++		}
+ 		/* try again with a bit different memory target */
+-		start = pageno + mask + 1;
++		start = pageno + (max_busy ? count : mask + 1);
+ 	}
+ 
++	if (pfn)
++		*err = 0;
++	else if (ret)
++		*err = ret;
+ 	pr_debug("%s(): returned %lx\n", __func__, pfn);
+ 	return pfn;
+ }
+ 
++/**
++ * dma_alloc_from_contiguous() - allocate pages from contiguous area
++ * @dev:   Pointer to device for which the allocation is performed.
++ * @count: Requested number of pages.
++ * @align: Requested alignment of pages (in PAGE_SIZE order).
++ *
++ * This function allocates memory buffer for specified device. It uses
++ * device specific contiguous memory area if available or the default
++ * global one. Requires architecture specific get_dev_cma_area() helper
++ * function.
++ */
++unsigned long dma_alloc_from_contiguous(struct device *dev, size_t count,
++				       unsigned int align)
++{
++	int err;
++
++	return __dma_alloc_from_contiguous(dev, count, align, 0, &err);
++}
++
++/**
++ * dma_alloc_from_contiguous_tries() - allocate pages, with bounded effort
++ * @dev:   Pointer to device for which the allocation is performed.
++ * @count: Requested number of pages.
++ * @align: Requested alignment of pages (in PAGE_SIZE order).
++ * @tries: Busy ranges after which to give up (at least 1).
++ * @err:   Optional: 0, -ENOMEM (no free range of @count pages left),
++ *         -EBUSY (every range tried was busy), or another error.
++ *
++ * dma_alloc_from_contiguous() moves on by one alignment step after a busy
++ * range, and searches the area twice more after a sleep.  With @align 0
++ * and one page in the way that cannot be migrated, that is one
++ * alloc_contig_range() (pageblock isolation, migration, draining every
++ * CPU's lists) per page of the area, three times over.  This variant moves
++ * on behind the whole busy range and stops after @tries busy ranges.
++ */
++unsigned long dma_alloc_from_contiguous_tries(struct device *dev, size_t count,
++					      unsigned int align, int tries,
++					      int *err)
++{
++	unsigned long pfn;
++	int e;
++
++	pfn = __dma_alloc_from_contiguous(dev, count, align,
++					  tries > 0 ? tries : 1, &e);
++	if (err)
++		*err = e;
++	return pfn;
++}
++
+ /**
+  * dma_release_from_contiguous() - release allocated pages
+  * @dev:   Pointer to device for which the pages were allocated.
+diff --git a/include/linux/dma-contiguous.h b/include/linux/dma-contiguous.h
+index 01376de..1f5384c 100644
+--- a/include/linux/dma-contiguous.h
++++ b/include/linux/dma-contiguous.h
+@@ -118,6 +118,9 @@ static inline int dma_declare_contiguous_reserved(struct device *dev,
+ 
+ unsigned long dma_alloc_from_contiguous(struct device *dev, size_t count,
+ 				       unsigned int order);
++unsigned long dma_alloc_from_contiguous_tries(struct device *dev, size_t count,
++					      unsigned int order, int tries,
++					      int *err);
+ bool dma_release_from_contiguous(struct device *dev, unsigned long pfn,
+ 				 int count);
+ 
+@@ -141,6 +144,16 @@ unsigned long dma_alloc_from_contiguous(struct device *dev, size_t count,
+ 	return 0;
+ }
+ 
++static inline
++unsigned long dma_alloc_from_contiguous_tries(struct device *dev, size_t count,
++					      unsigned int order, int tries,
++					      int *err)
++{
++	if (err)
++		*err = -ENOMEM;
++	return 0;
++}
++
+ static inline
+ bool dma_release_from_contiguous(struct device *dev, unsigned long pfn,
+ 				 int count)
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index 576b45d..7f4d6f5 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -718,6 +718,15 @@ static void free_one_page(struct zone *zone,
+ 	spin_lock(&zone->lock);
+ 	zone->pages_scanned = 0;
+ 
++	/*
++	 * The callers read the pageblock's type without zone->lock, and
++	 * set_migratetype_isolate()/unset_migratetype_isolate() change it
++	 * under zone->lock.  Read it again: a page freed into a pageblock
++	 * isolated meanwhile must not reach (and merge its free buddies onto)
++	 * an allocatable list, and one freed into a pageblock restored
++	 * meanwhile must not stay on the isolate list, uncounted.
++	 */
++	migratetype = get_pageblock_migratetype(page);
+ 	__free_one_page(page, zone, order, migratetype);
+ 	if (unlikely(migratetype != MIGRATE_ISOLATE))
+ 		__mod_zone_freepage_state(zone, 1 << order, migratetype);

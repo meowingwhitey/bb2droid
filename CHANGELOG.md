@@ -13,6 +13,13 @@ are in UTC.
 
 ### Added
 
+- Q20 Camera Test (`tools/camera-test-app`, `org.bb2droid.camtest`), in every image as
+  `/vendor/app/Q20CamTest`: a camera test app for the square screen and the keyboard. It shows
+  each camera's preview with a manual rotation override, takes JPEG stills at the largest or a
+  small size, and lists what the camera service reports (facing, sensor orientation, hardware
+  level, sizes, frame rate, the result of the last capture). The stock camera app does not fit
+  the 720x720 screen.
+
 - Voice of circuit-switched calls through the audio DSP (`dev` only; on the phone a call has
   audio): the test kernel builds the voice driver; with the boot word `q20_audio_voice=on` (in
   `development.json`) the DSP's voice services take the commands of such a call, and only those,
@@ -238,6 +245,16 @@ are in UTC.
 
 ### Fixed
 
+- Kernel, camera (patch 0135): opening a still capture after the preview could panic the
+  kernel. The CMA allocator retried a busy range one page further on hundreds of times; each try
+  isolated and migrated pageblocks; a race in `free_one_page()` then miscounted the free pages
+  of the Normal zone until the OOM killer had nothing left to kill. Contiguous allocations of the
+  capture driver now try at most three ranges, each starting behind the last busy one, without
+  sleeping or searching again; `free_one_page()` reads the pageblock type again under the zone
+  lock; a failed allocation logs one line, and the HAL then takes the still from the preview
+  mode.
+- Camera HAL: both cameras report sensor orientation 0 (they reported 90 and 270, so apps
+  showed the preview turned by 90 degrees). Measured on the phone with the camera test app.
 - Sensors: the gyroscope feature is declared, and the magnetometer's calibration attribute
   `cal`, which holds the chip's serial number, is readable by root only (patch 0069).
 - The boot chooser reads the battery level from the object BB10 has; an unreadable level is

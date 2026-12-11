@@ -304,7 +304,7 @@ static int make_cam(int rear)
     q20_engine_pick_modes(&cam->cfg.node, &p, &s);
     cam->id = rear ? 0 : 1;
     cam->facing = rear ? CAMERA_FACING_BACK : CAMERA_FACING_FRONT;
-    cam->orientation = rear ? 90 : 270;
+    cam->orientation = rear ? Q20_REAR_ORIENTATION : Q20_FRONT_ORIENTATION;
     cam->capture = 1;
     cam->has_flash = rear;
     cam->cfg.sys = &fake_sys;
@@ -463,6 +463,9 @@ static void check_chars(const camera_metadata_t *m, int rear)
           "minimum focus distance (0: fixed focus)");
     find_camera_metadata_ro_entry(m, ANDROID_FLASH_INFO_AVAILABLE, &e);
     CHECK(e.data.u8[0] == (rear ? 1 : 0), "flash unit");
+    /* As measured on the phone: both pictures upright with no rotation. */
+    find_camera_metadata_ro_entry(m, ANDROID_SENSOR_ORIENTATION, &e);
+    CHECK(e.count == 1 && e.data.i32[0] == 0, "sensor orientation 0: %d", e.count ? e.data.i32[0] : -1);
     find_camera_metadata_ro_entry(m, ANDROID_CONTROL_AE_AVAILABLE_MODES, &e);
     CHECK(rear ? e.count == 3 : e.count == 1, "AE modes: with the flash ON, AUTO_FLASH, ALWAYS_FLASH; else ON");
 }
@@ -526,6 +529,9 @@ static void case_static_torch_only(void)
     CHECK(count_of(m, ANDROID_REQUEST_AVAILABLE_CAPABILITIES) == 0, "no capability (as before)");
     find_camera_metadata_ro_entry(m, ANDROID_FLASH_INFO_AVAILABLE, &e);
     CHECK(e.data.u8[0] == 1, "flash unit");
+    find_camera_metadata_ro_entry(m, ANDROID_SENSOR_ORIENTATION, &e);
+    CHECK(e.count == 1 && e.data.i32[0] == Q20_REAR_ORIENTATION, "the rear camera's orientation: %d",
+          e.count ? e.data.i32[0] : -1);
     find_camera_metadata_ro_entry(m, ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS, &e);
     CHECK(e.count == 11, "11 keys listed as before: %zu", e.count);
     free_camera_metadata(m);

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Copyright The bb2droid Authors -->
+<resources>
+    <color name="icon_bg">#FF1565C0</color>
+
+    <!-- Black, no action bar, no grey veil over a focused view: the buttons draw their own focus frame. -->
+    <style name="Theme.CamTest" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:colorBackground">@android:color/black</item>
+        <item name="android:colorAccent">#FF7BD17F</item>
+        <item name="android:statusBarColor">#FF000000</item>
+        <item name="android:navigationBarColor">#FF000000</item>
+        <item name="android:defaultFocusHighlightEnabled">false</item>
+    </style>
+</resources>

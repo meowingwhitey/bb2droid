@@ -7,8 +7,9 @@
 #   install-device-tree.sh <LineageOS source root> [--manifest-only | --tree-only | --check]
 #
 # Run inside the build container. android/build/run.sh mounts this repository's android/
-# at /bb2droid/android, devices/ at /bb2droid/devices, tools/hwtest-app/ at /bb2droid/tools/hwtest-app
-# and local/ at /bb2droid/local, all read-only. The source root is the Docker volume /lineage.
+# at /bb2droid/android, devices/ at /bb2droid/devices, tools/hwtest-app/ at /bb2droid/tools/hwtest-app,
+# tools/camera-test-app/ at /bb2droid/tools/camera-test-app and local/ at /bb2droid/local, all
+# read-only. The source root is the Docker volume /lineage.
 #
 #   run.sh '/bb2droid/android/install-device-tree.sh /lineage --manifest-only'   # before repo sync
 #   run.sh '/bb2droid/android/install-device-tree.sh /lineage --tree-only'       # after repo sync, and after every edit of the device tree
@@ -52,6 +53,9 @@
 #      tools/hwtest-app/build.sh and the signing key that script makes. A prebuilt copy of the
 #      app placed by hand in <root>/vendor/blackberry/q20/hwtest/ is removed, because it would
 #      define the module Q20HwTest a second time.
+#      The camera test app likewise: the same four entries of tools/camera-test-app ->
+#      <root>/device/blackberry/classic/camera-test-app/, compiled as the module Q20CamTest
+#      (never its out/ or hosttest/).
 #
 # The patches (patches/apply-patches.sh) are applied separately so that they are easy to undo.
 #
@@ -97,13 +101,18 @@ HWTEST_FILES="Android.bp AndroidManifest.xml res src"
 HWTEST_DIR=hwtest-app
 # A prebuilt copy of the app placed here by hand would be a second Q20HwTest (removed, see step 8).
 HWTEST_PREBUILT="$ROOT/vendor/blackberry/q20/hwtest"
+# The camera test app: the same files of tools/camera-test-app, in camera-test-app/
+# (CAMTEST_APP_FOLDER of android/build/flavour.py).
+CAMTEST_SRC="$REPO/tools/camera-test-app"
+CAMTEST_FILES="$HWTEST_FILES"
+CAMTEST_DIR=camera-test-app
 FIRMWARE_IN_IMAGE=${Q20_FIRMWARE_IN_IMAGE:-false}
 
 if [ ! -d "$ROOT/.repo" ]; then
     echo "error: no .repo in $ROOT. Run repo init first." >&2
     exit 1
 fi
-for d in "$TREE_SRC" "$GFX_SRC" "$MANIFESTS" "$HWTEST_SRC"; do
+for d in "$TREE_SRC" "$GFX_SRC" "$MANIFESTS" "$HWTEST_SRC" "$CAMTEST_SRC"; do
     [ -d "$d" ] || { echo "error: $d is missing (is the repository mounted completely?)" >&2; exit 1; }
 done
 
@@ -137,9 +146,9 @@ if [ "$MODE" = "--check" ]; then
     if [ ! -d "$DEST" ]; then
         echo "check: $DEST does not exist" >&2; exit 1
     fi
-    # Device tree. graphics/ and hwtest-app/ are compared separately (they come from other
-    # folders of the repository).
-    if ! diff -r -q -x graphics -x "$HWTEST_DIR" "$TREE_SRC" "$DEST"; then rc=1; fi
+    # Device tree. graphics/, hwtest-app/ and camera-test-app/ are compared separately (they
+    # come from other folders of the repository).
+    if ! diff -r -q -x graphics -x "$HWTEST_DIR" -x "$CAMTEST_DIR" "$TREE_SRC" "$DEST"; then rc=1; fi
     for f in $GFX_FILES; do
         if ! cmp -s "$GFX_SRC/$f" "$DEST/graphics/$f"; then echo "differs: graphics/$f"; rc=1; fi
     done
@@ -150,6 +159,11 @@ if [ "$MODE" = "--check" ]; then
     done
     extra=$(cd "$DEST/$HWTEST_DIR" 2>/dev/null && ls -A | grep -v -x -F "$(echo $HWTEST_FILES | tr ' ' '\n')" || true)
     [ -z "$extra" ] || { echo "only in the volume: $HWTEST_DIR/$extra"; rc=1; }
+    for f in $CAMTEST_FILES; do
+        if ! diff -r -q "$CAMTEST_SRC/$f" "$DEST/$CAMTEST_DIR/$f"; then rc=1; fi
+    done
+    extra=$(cd "$DEST/$CAMTEST_DIR" 2>/dev/null && ls -A | grep -v -x -F "$(echo $CAMTEST_FILES | tr ' ' '\n')" || true)
+    [ -z "$extra" ] || { echo "only in the volume: $CAMTEST_DIR/$extra"; rc=1; }
     [ ! -e "$HWTEST_PREBUILT" ] || { echo "present: vendor/blackberry/q20/hwtest (a second module Q20HwTest)"; rc=1; }
     cmp -s "$(manifest_src)" "$ROOT/.repo/local_manifests/q20.xml" || { echo "differs: .repo/local_manifests/q20.xml"; rc=1; }
     cmp -s "$MANIFESTS/q20-trim.xml" "$ROOT/.repo/local_manifests/q20-trim.xml" || { echo "differs: .repo/local_manifests/q20-trim.xml"; rc=1; }
@@ -239,6 +253,13 @@ for f in $HWTEST_FILES; do
     cp -R "$HWTEST_SRC/$f" "$DEST/$HWTEST_DIR/"
 done
 echo "hardware test app: $DEST/$HWTEST_DIR (module Q20HwTest, built from source)"
+
+# Camera test app, the same way (module Q20CamTest in device.mk). Never out/ or hosttest/.
+mkdir -p "$DEST/$CAMTEST_DIR"
+for f in $CAMTEST_FILES; do
+    cp -R "$CAMTEST_SRC/$f" "$DEST/$CAMTEST_DIR/"
+done
+echo "camera test app: $DEST/$CAMTEST_DIR (module Q20CamTest, built from source)"
 
 # Guard makefile for the msm8960 CAF HALs. The official and the LineageOS-UL manifests
 # create this link only for msm8974 and later.

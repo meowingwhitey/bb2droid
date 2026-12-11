@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Copyright The bb2droid Authors -->
+<!-- White camera body with a lens ring, inside the 66 dp safe zone of the 108 dp adaptive icon. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M35,42h8l4,-6h14l4,6h8a4,4 0,0 1,4 4v24a4,4 0,0 1,-4 4h-38a4,4 0,0 1,-4 -4v-24a4,4 0,0 1,4 -4z
+                          M54,47a11,11 0,1 0,0 22a11,11 0,1 0,0 -22z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M54,51a7,7 0,1 1,0 14a7,7 0,1 1,0 -14z" />
+</vector>

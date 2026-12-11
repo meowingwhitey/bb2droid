@@ -117,6 +117,7 @@ host-tests)
     step "sensors HAL host test" devices/classic/android/device/sensors/hosttest/run.sh
     step "audio HAL configuration host test" sh devices/classic/android/device/audio/hosttest/run.sh
     step "camera HAL host test" sh devices/classic/android/device/camera/hosttest/run.sh
+    step "camera test app host test" sh tools/camera-test-app/hosttest/run.sh
     step "QMI RIL host test" sh devices/classic/android/device/modem/ril/hosttest/run.sh
     step "modem agent settings checks host test" python3 -I devices/classic/android/device/modem/agent/hosttest/test_envcheck.py
     step "device performance properties host test" python3 -I devices/classic/android/device/perf/hosttest/test_perf_props.py

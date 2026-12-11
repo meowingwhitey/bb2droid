@@ -176,6 +176,14 @@ PRODUCT_PACKAGES += \
 PRODUCT_PACKAGES += \
     Q20HwTest
 
+# Q20 Camera Test (org.bb2droid.camtest): camera test app (preview of each camera with a rotation
+# override, stills, the reported orientation) as /vendor/app/Q20CamTest. Its source is
+# tools/camera-test-app; install-device-tree.sh copies it to camera-test-app/ of this tree and the
+# build compiles it there, as for Q20HwTest. Same key and the same kind of app; its one runtime
+# permission (camera) it asks for itself.
+PRODUCT_PACKAGES += \
+    Q20CamTest
+
 # ---------------------------------------------------------------------------
 # Feature declarations
 # ---------------------------------------------------------------------------

@@ -9,6 +9,8 @@
                     torch off and fails with -ENODEV; a failed open of a capture camera answers -ENODEV, -EUSERS or
                     -EINVAL; the rear camera holds the torch while open; no vendor tags, no open_legacy; the capture
                     nodes are found by their card names.
+  orientation       the sensor orientation measured on the phone (hal3.h: 0 for both cameras) is what camera.c gives
+                    the rear, front and torch-only cameras and what metadata.c reports for them.
   metadata.c        the static characteristics hold every key the claimed level (LEGACY, BACKWARD_COMPATIBLE alone)
                     and the clients (the old camera API, the Camera2 app, CameraX, Open Camera) need; the key list is
                     made from the keys themselves; default requests use request keys only; results carry the sensor
@@ -148,6 +150,33 @@ def check_module(camera_c, hal3_c):
         raise Refused('the capture nodes are found by their card names')
     if not re.search(r'conflicting_devices_length = cam->n_conflicting;', code):
         raise Refused('capture cameras must name each other as conflicting (one powered sensor at a time)')
+
+
+# ---------------------------------------------------------------- orientation
+
+# android.sensor.orientation as measured on the phone (natural orientation, keyboard below the screen, display
+# rotation 0): both cameras' pictures are upright with no rotation.
+ORIENTATION = {'Q20_REAR_ORIENTATION': '0', 'Q20_FRONT_ORIENTATION': '0'}
+
+
+def check_orientation(camera_c, hal3_h, metadata_c):
+    defined = dict(re.findall(r'^#define (Q20_\w+_ORIENTATION) (\S+)$', strip_c_comments(hal3_h), re.M))
+    if defined != ORIENTATION:
+        raise Refused('sensor orientation %s: the measured values are %s' % (defined, ORIENTATION))
+    code = strip_c_comments(camera_c)
+    for name, card, facing in (('k_rear', 'Q20_CARD_REAR', 'CAMERA_FACING_BACK'),
+                               ('k_front', 'Q20_CARD_FRONT', 'CAMERA_FACING_FRONT')):
+        found = re.search(r'static const struct sensor_facts %s = \{\s*(\w+), (\w+), (\w+),' % name, code)
+        expected = (card, facing, 'Q20_%s_ORIENTATION' % ('REAR' if name == 'k_rear' else 'FRONT'))
+        if not found or found.groups() != expected:
+            raise Refused('%s must be %s' % (name, ', '.join(expected)))
+    if re.findall(r'cam->orientation = ([^;]*);', code) != ['f->orientation', 'Q20_REAR_ORIENTATION']:
+        raise Refused('the capture cameras take the table value, the torch-only camera the rear one')
+    meta = strip_c_comments(metadata_c)
+    if 'put_i32(&b, ANDROID_SENSOR_ORIENTATION, cam->orientation);' not in function(meta, 'q20_meta_characteristics'):
+        raise Refused('the characteristics report the camera\'s orientation')
+    if 'put_i32(&b, ANDROID_SENSOR_ORIENTATION, Q20_REAR_ORIENTATION);' not in function(meta, 'q20_meta_torch_only'):
+        raise Refused('the torch-only camera reports the rear orientation')
 
 
 # ---------------------------------------------------------------- metadata.c
@@ -433,6 +462,30 @@ class Module(Base):
         self.refused(check_module, self.args, 0, '        return -ENODEV;\n    }\n    g_open = cam;',
                      '        return rc;\n    }\n    g_open = cam;')
         self.refused(check_module, self.args, 0, '            q20_torch_hold(g_torch, 1);\n', '')
+
+
+class Orientation(Base):
+    def setUp(self):
+        self.args = [text(CAMERA, 'camera.c'), text(CAMERA, 'hal3.h'), text(CAMERA, 'metadata.c')]
+
+    def test_repository_files(self):
+        check_orientation(*self.args)
+
+    def test_measured_values(self):
+        self.refused(check_orientation, self.args, 1, '#define Q20_REAR_ORIENTATION 0\n',
+                     '#define Q20_REAR_ORIENTATION 90\n')
+        self.refused(check_orientation, self.args, 1, '#define Q20_FRONT_ORIENTATION 0\n',
+                     '#define Q20_FRONT_ORIENTATION 270\n')
+
+    def test_cameras(self):
+        self.refused(check_orientation, self.args, 0, 'CAMERA_FACING_FRONT, Q20_FRONT_ORIENTATION,',
+                     'CAMERA_FACING_FRONT, 270,')
+        self.refused(check_orientation, self.args, 0, 'cam->orientation = Q20_REAR_ORIENTATION;',
+                     'cam->orientation = 90;')
+        self.refused(check_orientation, self.args, 2, 'ANDROID_SENSOR_ORIENTATION, Q20_REAR_ORIENTATION);',
+                     'ANDROID_SENSOR_ORIENTATION, 90);')
+        self.refused(check_orientation, self.args, 2, 'ANDROID_SENSOR_ORIENTATION, cam->orientation);',
+                     'ANDROID_SENSOR_ORIENTATION, 90);')
 
 
 class Metadata(Base):

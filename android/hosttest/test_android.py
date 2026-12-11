@@ -12,7 +12,8 @@ Also checks that the files that implement the flavours agree with devices/classi
 the init scripts, device.mk, the overlays and android/build/run.sh.
 
 Checks the hardware test app as the build takes it (tools/hwtest-app): its module, its manifest, that device.mk
-adds it outside any condition, and that its source has no logging, file, process or network calls.
+adds it outside any condition, and that its source has no logging, file, process or network calls. The camera test
+app (tools/camera-test-app) goes into the device tree the same way (its own checks are in its hosttest/).
 
 Runs boot scripts of the device tree on the computer, under every POSIX shell found (sh, dash, ksh, mksh,
 bash): "q20-boot.sh firmware-import" against card images with a firmware area made here, and
@@ -40,6 +41,7 @@ ANDROID = os.path.dirname(HERE)
 ROOT = os.path.dirname(ANDROID)
 DEVICE = os.path.join(ROOT, 'devices', 'classic', 'android', 'device')
 HWTEST_APP = os.path.join(ROOT, 'tools', 'hwtest-app')
+CAMTEST_APP = os.path.join(ROOT, 'tools', 'camera-test-app')
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(ANDROID, 'build'))
 import flavour  # noqa: E402
@@ -337,13 +339,14 @@ def installed_copy(target):
     for name in flavour.GRAPHICS_FILES:
         shutil.copyfile(os.path.join(ROOT, 'devices', 'classic', 'android', 'graphics', name),
                         os.path.join(target, 'graphics', name))
-    for name in flavour.HWTEST_APP_FILES:
-        source, copy = os.path.join(HWTEST_APP, name), os.path.join(target, flavour.HWTEST_APP_FOLDER, name)
-        if os.path.isdir(source):
-            shutil.copytree(source, copy)
-        else:
-            os.makedirs(os.path.dirname(copy), exist_ok=True)
-            shutil.copyfile(source, copy)
+    for app, folder in ((HWTEST_APP, flavour.HWTEST_APP_FOLDER), (CAMTEST_APP, flavour.CAMTEST_APP_FOLDER)):
+        for name in flavour.HWTEST_APP_FILES:
+            source, copy = os.path.join(app, name), os.path.join(target, folder, name)
+            if os.path.isdir(source):
+                shutil.copytree(source, copy)
+            else:
+                os.makedirs(os.path.dirname(copy), exist_ok=True)
+                shutil.copyfile(source, copy)
 
 
 class Record(unittest.TestCase):
@@ -930,6 +933,8 @@ class InstallDeviceTree(unittest.TestCase):
         self.assertEqual(status, 0, output)
         app = os.path.join(root, 'device', 'blackberry', 'classic', flavour.HWTEST_APP_FOLDER)
         self.assertEqual(sorted(os.listdir(app)), sorted(flavour.HWTEST_APP_FILES))
+        camera_app = os.path.join(root, 'device', 'blackberry', 'classic', flavour.CAMTEST_APP_FOLDER)
+        self.assertEqual(sorted(os.listdir(camera_app)), sorted(flavour.HWTEST_APP_FILES))
         self.assertFalse(os.path.exists(os.path.dirname(prebuilt)))
         self.assertIn('removed the prebuilt copy', output)
         self.assertEqual(flavour.tree_state(flavour.installed_tree_entries(os.path.dirname(app))),
@@ -964,8 +969,13 @@ class HardwareTestApp(unittest.TestCase):
         self.assertEqual(re.search(r'^HWTEST_FILES="([^"]*)"$', script, re.M).group(1).split(),
                          list(flavour.HWTEST_APP_FILES))
         self.assertEqual(re.search(r'^HWTEST_DIR=(\S+)$', script, re.M).group(1), flavour.HWTEST_APP_FOLDER)
+        self.assertEqual(re.search(r'^CAMTEST_FILES="([^"]*)"$', script, re.M).group(1), '$HWTEST_FILES')
+        self.assertEqual(re.search(r'^CAMTEST_DIR=(\S+)$', script, re.M).group(1), flavour.CAMTEST_APP_FOLDER)
+        self.assertIn('CAMTEST_SRC="$REPO/tools/camera-test-app"\n', script)
         with open(os.path.join(ANDROID, 'build', 'run.sh'), encoding='utf-8') as source:
-            self.assertIn('-v "$REPO/tools/hwtest-app":/bb2droid/tools/hwtest-app:ro\n', source.read())
+            run = source.read()
+        self.assertIn('-v "$REPO/tools/hwtest-app":/bb2droid/tools/hwtest-app:ro\n', run)
+        self.assertIn('-v "$REPO/tools/camera-test-app":/bb2droid/tools/camera-test-app:ro\n', run)
 
     def test_in_every_image(self):
         """device.mk adds the module outside any condition."""
@@ -977,9 +987,9 @@ class HardwareTestApp(unittest.TestCase):
                     depth += 1
                 elif word == 'endif':
                     depth -= 1
-                elif line.strip() == 'Q20HwTest':
-                    found.append(depth)
-        self.assertEqual(found, [0])
+                elif line.strip() in ('Q20HwTest', 'Q20CamTest'):
+                    found.append((line.strip(), depth))
+        self.assertEqual(found, [('Q20HwTest', 0), ('Q20CamTest', 0)])
         self.assertNotIn('Q20_WITH_HWTEST', json.dumps(flavour.load()))
 
     def test_module(self):

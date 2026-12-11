@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Copyright The bb2droid Authors -->
+<!--
+  Q20 Camera Test: what the camera service reports, the preview orientation by eye, front/back switch and a
+  JPEG still, for the BlackBerry Classic (Q20) on LineageOS 19.1. Plain framework Java, no libraries.
+  No INTERNET permission: the app never uses the network. Nothing is written to logcat.
+  The only files it writes are the stills, in its own folder Android/data/org.bb2droid.camtest/files/Pictures.
+  Bump versionCode for every build that is installed with "pm install -r".
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.bb2droid.camtest"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="32" />
+
+    <!-- Runtime permission, asked for at start; "pm install -g" grants it. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+
+    <application
+        android:label="Q20 Camera Test"
+        android:icon="@drawable/ic_launcher"
+        android:theme="@style/Theme.CamTest"
+        android:allowBackup="false"
+        android:supportsRtl="false">
+        <!-- configChanges: a rotation or keyboard change only recomputes the preview transform, without reopening the camera. -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode"
+            android:windowSoftInputMode="stateAlwaysHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

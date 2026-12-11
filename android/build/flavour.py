@@ -54,6 +54,11 @@ DEFINITION = os.path.join('devices', 'classic', 'android', 'flavours.json')
 GRAPHICS_FILES = ('BoardConfigGraphics.mk', 'proprietary-files-graphics.txt')
 HWTEST_APP_FILES = ('Android.bp', 'AndroidManifest.xml', 'res', 'src')
 HWTEST_APP_FOLDER = 'hwtest-app'
+# The camera test app: the same files of tools/camera-test-app, in camera-test-app/ (CAMTEST_DIR of
+# install-device-tree.sh).
+CAMTEST_APP_FOLDER = 'camera-test-app'
+# Repository folder under tools/ -> folder of the device tree, for each app the build compiles.
+APP_FOLDERS = (('hwtest-app', HWTEST_APP_FOLDER), ('camera-test-app', CAMTEST_APP_FOLDER))
 # Which image each build goal makes, and the file list the build writes next to it.
 IMAGE_GOALS = {'systemimage': ('system.img',), 'vendorimage': ('vendor.img',), 'ramdisk': ('ramdisk.img',),
                'droid': ('system.img', 'vendor.img', 'ramdisk.img'),
@@ -285,14 +290,15 @@ def repository_tree_entries(repository=REPOSITORY):
     entries = installed_tree_entries(os.path.join(repository, 'devices', 'classic', 'android', 'device'))
     graphics = os.path.join(repository, 'devices', 'classic', 'android', 'graphics')
     entries += [(os.path.join('graphics', entry), os.path.join(graphics, entry)) for entry in GRAPHICS_FILES]
-    app = os.path.join(repository, 'tools', 'hwtest-app')
-    for entry in HWTEST_APP_FILES:
-        path = os.path.join(app, entry)
-        if os.path.isdir(path):
-            entries += [(os.path.join(HWTEST_APP_FOLDER, entry, relative), source)
-                        for relative, source in installed_tree_entries(path)]
-        else:
-            entries.append((os.path.join(HWTEST_APP_FOLDER, entry), path))
+    for tools_folder, tree_folder in APP_FOLDERS:
+        app = os.path.join(repository, 'tools', tools_folder)
+        for entry in HWTEST_APP_FILES:
+            path = os.path.join(app, entry)
+            if os.path.isdir(path):
+                entries += [(os.path.join(tree_folder, entry, relative), source)
+                            for relative, source in installed_tree_entries(path)]
+            else:
+                entries.append((os.path.join(tree_folder, entry), path))
     return entries
 
 

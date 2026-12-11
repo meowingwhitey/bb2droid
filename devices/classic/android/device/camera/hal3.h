@@ -17,6 +17,16 @@
 extern "C" {
 #endif
 
+/*
+ * Sensor orientation (android.sensor.orientation): the clockwise rotation that shows a camera's picture upright on
+ * the screen in the phone's natural orientation (keyboard below the screen, display rotation 0). Measured on the
+ * phone with tools/camera-test-app (its rotation override): both cameras' pictures are upright with no rotation,
+ * so both report 0; the framework still mirrors the front picture, as for every front camera. The torch-only
+ * camera stands for the rear camera and reports the rear value.
+ */
+#define Q20_REAR_ORIENTATION 0
+#define Q20_FRONT_ORIENTATION 0
+
 /* One camera as the module offers it. */
 struct q20_cam {
     int id;

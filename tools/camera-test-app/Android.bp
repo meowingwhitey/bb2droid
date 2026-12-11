@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright The bb2droid Authors
+//
+// Q20 Camera Test (org.bb2droid.camtest), built from source by the Android build and installed as
+// /vendor/app/Q20CamTest.
+//
+// android/install-device-tree.sh copies this file, AndroidManifest.xml, res/ and src/ (never out/ or
+// hosttest/) to camera-test-app/ of the device tree in the source tree; device.mk adds the module to
+// PRODUCT_PACKAGES, as for tools/hwtest-app.
+// No certificate is named, so the build signs the app with its default key, as it does every app that
+// names none. An ordinary app: not platform-signed, no shared user id, not privileged. The camera
+// permission is a runtime permission that the app asks for at start.
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+android_app {
+    name: "Q20CamTest",
+    vendor: true,
+    sdk_version: "current",
+    min_sdk_version: "31",
+    srcs: ["src/**/*.java"],
+    resource_dirs: ["res"],
+    optimize: {
+        enabled: false,
+    },
+    dex_preopt: {
+        enabled: false,
+    },
+}
