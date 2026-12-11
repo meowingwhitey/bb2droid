@@ -1,0 +1,286 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ASoC: msm: qdsp6: Q20: voice through the adopted DSP on the
+ card's AFE ports only
+
+q6voice.c, built with CONFIG_SND_SOC_VOICE, on the Classic
+(CONFIG_Q20_AUDIO_PLAY):
+
+- only the CS voice of the modem may start (the passive control of the
+  modem's MVM and CVS); VoIP, VoLTE and Voice2 are refused before
+  anything goes to the DSP;
+- voc_set_rxtx_port() accepts SLIMBUS_0_RX (0x4000) for RX and
+  SLIMBUS_0_TX (0x4001) for TX and nothing else, and a start (or the
+  reconnection after a device change) needs both directions connected to
+  those ports.  The defaults of the base driver, ports 0 and 1
+  (PRIMARY_I2S), are never used;
+- the external echo reference, in-call music and in-call recording are
+  refused;
+- no ION buffers are allocated at boot: there is no ION device at that
+  time on this board, and the buffers only carry the calibration of VoIP
+  and VoLTE.
+
+msm-pcm-voice.c gets a pointer operation that returns 0 and a copy
+operation that refuses every transfer.  The PCM is hostless and moves no
+data, but the ALSA core asks for the pointer of a running stream on a
+status or delay request and on a read or a write, and the base driver
+has none: such a request from user space would call a NULL pointer.  A
+write from user space would also be copied into the one page the ASoC
+core gives a hostless PCM, while the driver's limits allow an 8 KiB
+buffer: past the end of that page.  Reads and writes now fail with
+-EPERM; opening, preparing, starting and closing are unchanged.
+
+Without the voice driver q20-voice-off.c still answers
+msm-pcm-routing.c; with it, q20-voice-off.o is not built.  Nothing here
+runs unless user space opens the voice PCM, and that PCM exists only
+with q20_audio_voice=on (next patch).
+---
+ sound/soc/msm/Makefile        |  8 +++-
+ sound/soc/msm/msm-pcm-voice.c | 32 ++++++++++++++++
+ sound/soc/msm/qdsp6/q6voice.c | 85 +++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 123 insertions(+), 2 deletions(-)
+
+diff --git a/sound/soc/msm/Makefile b/sound/soc/msm/Makefile
+index fb46146..699550f 100644
+--- a/sound/soc/msm/Makefile
++++ b/sound/soc/msm/Makefile
+@@ -78,8 +78,12 @@ endif
+ 
+ obj-$(CONFIG_SND_SOC_MSM8960) += snd-soc-msm8960.o
+ 
+-# BlackBerry Classic speaker card (test configuration)
+-obj-$(CONFIG_SND_SOC_Q20_CLASSIC) += q20-classic.o q20-voice-off.o
++# BlackBerry Classic speaker card (test configuration).  Without the voice
++# driver, q20-voice-off.o answers the voice calls of msm-pcm-routing.c.
++obj-$(CONFIG_SND_SOC_Q20_CLASSIC) += q20-classic.o
++ifneq ($(CONFIG_SND_SOC_VOICE),y)
++obj-$(CONFIG_SND_SOC_Q20_CLASSIC) += q20-voice-off.o
++endif
+ 
+ # Generic MSM drivers
+ snd-soc-hostless-pcm-objs := msm-pcm-hostless.o
+diff --git a/sound/soc/msm/msm-pcm-voice.c b/sound/soc/msm/msm-pcm-voice.c
+index e55a5e3..9256f82 100644
+--- a/sound/soc/msm/msm-pcm-voice.c
++++ b/sound/soc/msm/msm-pcm-voice.c
+@@ -17,6 +17,7 @@
+ #include <linux/wait.h>
+ #include <linux/platform_device.h>
+ #include <linux/slab.h>
++#include <linux/ratelimit.h>
+ #include <sound/core.h>
+ #include <sound/soc.h>
+ #include <sound/soc-dapm.h>
+@@ -575,12 +576,43 @@ static struct snd_kcontrol_new msm_voice_controls[] = {
+ 		       msm_voice2_volume_get, msm_voice2_volume_put),
+ };
+ 
++#ifdef CONFIG_Q20_AUDIO_PLAY
++/*
++ * BlackBerry Classic (CONFIG_Q20_AUDIO_PLAY): this PCM is hostless and
++ * moves no data, but the ALSA core still asks for the pointer of a running
++ * stream (a status or delay request, a read or a write from user space),
++ * and without this operation that call goes to a NULL pointer.  Always 0.
++ */
++static snd_pcm_uframes_t msm_pcm_pointer(struct snd_pcm_substream *substream)
++{
++	return 0;
++}
++
++/*
++ * Nor may a read or a write from user space reach the buffer: the ASoC core
++ * gives a hostless PCM one page (soc_pcm_hw_params()), while the limits
++ * above allow a buffer of 8 KiB, so the core's own copy could run past that
++ * page.  Every transfer is refused instead.
++ */
++static int msm_pcm_copy(struct snd_pcm_substream *substream, int channel,
++			snd_pcm_uframes_t hwoff, void __user *buf,
++			snd_pcm_uframes_t frames)
++{
++	pr_err_ratelimited("%s: the voice PCM is hostless: no data goes through it\n", __func__);
++	return -EPERM;
++}
++#endif
++
+ static struct snd_pcm_ops msm_pcm_ops = {
+ 	.open           = msm_pcm_open,
+ 	.hw_params	= msm_pcm_hw_params,
+ 	.close          = msm_pcm_close,
+ 	.prepare        = msm_pcm_prepare,
+ 	.trigger        = msm_pcm_trigger,
++#ifdef CONFIG_Q20_AUDIO_PLAY
++	.pointer        = msm_pcm_pointer,
++	.copy           = msm_pcm_copy,
++#endif
+ };
+ 
+ 
+diff --git a/sound/soc/msm/qdsp6/q6voice.c b/sound/soc/msm/qdsp6/q6voice.c
+index 94d53b0..427ec34 100644
+--- a/sound/soc/msm/qdsp6/q6voice.c
++++ b/sound/soc/msm/qdsp6/q6voice.c
+@@ -17,6 +17,7 @@
+ #include <linux/uaccess.h>
+ #include <linux/wait.h>
+ #include <linux/mutex.h>
++#include <linux/ratelimit.h>
+ 
+ #include <asm/mach-types.h>
+ #include <mach/qdsp6v2/audio_acdb.h>
+@@ -201,6 +202,44 @@ static bool is_voice2_session(u16 session_id)
+ 	return (session_id == common.voice[VOC_PATH_VOICE2_PASSIVE].session_id);
+ }
+ 
++#ifdef CONFIG_Q20_AUDIO_PLAY
++/*
++ * BlackBerry Classic (CONFIG_Q20_AUDIO_PLAY): the DSP is the one BB10 left
++ * running and the board has one voice path, the circuit-switched calls of
++ * the modem, through the AFE ports of the card's back ends: SLIMBUS_0_RX
++ * (0x4000, the codec's RX1 to the earpiece or the speaker) and SLIMBUS_0_TX
++ * (0x4001, the microphones).  Refused here before anything goes to the DSP:
++ * any other AFE port, a start before both directions are connected to
++ * those ports, VoIP, VoLTE, the second voice subscription, an external
++ * echo reference, in-call music and in-call recording.  The APR transport
++ * (apr_tal_q20.c) refuses the same commands again, and lets the voice
++ * commands through at all only with q20_audio_voice=on.
++ */
++static bool q20_voc_port_ok(uint32_t port_id, uint32_t dev_type)
++{
++	return port_id == (dev_type == DEV_RX ? SLIMBUS_0_RX : SLIMBUS_0_TX);
++}
++
++/* With v->lock held. */
++static int q20_voc_start_ok(struct voice_data *v)
++{
++	if (!is_voice_session(v->session_id)) {
++		pr_err("q20: voice: refused: only the CS voice of the modem (not VoIP, VoLTE or Voice2)\n");
++		return -EPERM;
++	}
++	if (!v->voc_route_state.rx_route_flag || !v->voc_route_state.tx_route_flag ||
++	    !q20_voc_port_ok(v->dev_rx.port_id, DEV_RX) || !q20_voc_port_ok(v->dev_tx.port_id, DEV_TX) ||
++	    common.ec_ref_ext) {
++		pr_err("q20: voice: refused: RX %s on 0x%x, TX %s on 0x%x, external echo reference %d: both directions must be connected, to 0x%x and 0x%x\n",
++		       v->voc_route_state.rx_route_flag ? "connected" : "not connected", v->dev_rx.port_id,
++		       v->voc_route_state.tx_route_flag ? "connected" : "not connected", v->dev_tx.port_id,
++		       common.ec_ref_ext, SLIMBUS_0_RX, SLIMBUS_0_TX);
++		return -EPERM;
++	}
++	return 0;
++}
++#endif
++
+ /* Only for memory allocated in the voice driver */
+ /* which includes voip & volte */
+ static int voice_get_cal_kernel_addr(int16_t session_id, int cal_type,
+@@ -2921,6 +2960,13 @@ int voc_start_record(uint32_t port_id, uint32_t set)
+ 	u16 cvs_handle;
+ 	int i, rec_set = 0;
+ 
++#ifdef CONFIG_Q20_AUDIO_PLAY
++	if (set) {
++		pr_err("q20: voice: in-call recording refused\n");
++		return -EPERM;
++	}
++#endif
++
+ 	for (i = 0; i < MAX_VOC_SESSIONS; i++) {
+ 		struct voice_data *v = &common.voice[i];
+ 		pr_debug("%s: i:%d port_id: %d, set: %d\n",
+@@ -3158,6 +3204,12 @@ int voc_start_playback(uint32_t set)
+ 	u16 cvs_handle;
+ 	int i;
+ 
++#ifdef CONFIG_Q20_AUDIO_PLAY
++	if (set) {
++		pr_err("q20: voice: in-call music refused\n");
++		return -EPERM;
++	}
++#endif
+ 
+ 	for (i = 0; i < MAX_VOC_SESSIONS; i++) {
+ 		struct voice_data *v = &common.voice[i];
+@@ -3241,6 +3293,11 @@ int voc_enable_cvp(uint16_t session_id)
+ 	mutex_lock(&v->lock);
+ 
+ 	if (v->voc_state == VOC_CHANGE) {
++#ifdef CONFIG_Q20_AUDIO_PLAY
++		ret = q20_voc_start_ok(v);
++		if (ret)
++			goto fail;
++#endif
+ 
+ 		if (common.ec_ref_ext == true) {
+ 			ret = voice_send_set_device_cmd_v2(v);
+@@ -3557,6 +3614,13 @@ int voc_set_rxtx_port(uint16_t session_id, uint32_t port_id, uint32_t dev_type)
+ 	}
+ 
+ 	pr_debug("%s: port_id=%d, type=%d\n", __func__, port_id, dev_type);
++#ifdef CONFIG_Q20_AUDIO_PLAY
++	if (!q20_voc_port_ok(port_id, dev_type)) {
++		pr_err_ratelimited("q20: voice: AFE port 0x%x refused for %s: only 0x%x (RX) and 0x%x (TX)\n",
++				   port_id, dev_type == DEV_RX ? "RX" : "TX", SLIMBUS_0_RX, SLIMBUS_0_TX);
++		return -EPERM;
++	}
++#endif
+ 
+ 	mutex_lock(&v->lock);
+ 
+@@ -3708,6 +3772,11 @@ int voc_start_voice_call(uint16_t session_id)
+ 
+ 	if ((v->voc_state == VOC_INIT) ||
+ 		(v->voc_state == VOC_RELEASE)) {
++#ifdef CONFIG_Q20_AUDIO_PLAY
++		ret = q20_voc_start_ok(v);
++		if (ret)
++			goto fail;
++#endif
+ 		ret = voice_apr_register();
+ 		if (ret < 0) {
+ 			pr_err("%s:  apr register failed\n", __func__);
+@@ -3814,6 +3883,12 @@ int voc_set_ext_ec_ref(uint16_t port_id, bool state)
+ {
+ 	int ret = 0;
+ 
++#ifdef CONFIG_Q20_AUDIO_PLAY
++	if (state) {
++		pr_err("q20: voice: external echo reference (port 0x%x) refused\n", port_id);
++		return -EPERM;
++	}
++#endif
+ 	mutex_lock(&common.common_lock);
+ 	if (state == true) {
+ 		if (port_id == AFE_PORT_INVALID) {
+@@ -4186,6 +4261,7 @@ static int32_t qdsp_cvp_callback(struct apr_client_data *data, void *priv)
+ }
+ 
+ 
++#ifndef CONFIG_Q20_AUDIO_PLAY
+ static void voice_allocate_shared_memory(void)
+ {
+ 	int			i, j, result;
+@@ -4252,6 +4328,7 @@ err_ion_client:
+ err:
+ 	return;
+ }
++#endif
+ 
+ static int __init voice_init(void)
+ {
+@@ -4259,8 +4336,16 @@ static int __init voice_init(void)
+ 
+ 	memset(&common, 0, sizeof(struct common_data));
+ 
++#ifdef CONFIG_Q20_AUDIO_PLAY
++	/*
++	 * BlackBerry Classic: no ION device at this time (or at all without the
++	 * GPU), and the buffers are only for the calibration of VoIP and VoLTE,
++	 * which this board does not run: nothing is allocated.
++	 */
++#else
+ 	/* Allocate shared memory */
+ 	voice_allocate_shared_memory();
++#endif
+ 
+ 	/* set default value */
+ 	common.default_mute_val = 0;  /* default is un-mute */

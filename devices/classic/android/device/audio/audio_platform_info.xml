@@ -8,23 +8,27 @@
   platform_info_init() in hal/platform_info.c. The HAL also starts without this file (it then
   keeps its built-in table); the file only narrows what the HAL may do on this card.
 
-  pcm_ids: the card has one PCM device, 0 (front end MultiMedia1), with a playback and a capture
-    direction. Only the use case of the primary output (USECASE_AUDIO_PLAYBACK_DEEP_BUFFER, out,
-    48 kHz) may open its playback side, and only the use case of the primary input
-    (USECASE_AUDIO_RECORD, in) its capture side. Every other use case gets -1, so the HAL refuses
-    it before it opens anything ("Invalid PCM device id" for an output, "Could not find PCM
-    device id" for an input), also if a later kernel gives the card more PCM devices: no voice,
-    in-call recording, VoIP, offload, FM, HFP, multi-channel, low-latency, compressed or proxy
-    stream.
+  pcm_ids: the card has PCM device 0 (front end MultiMedia1), with a playback and a capture
+    direction, and with q20_audio_voice=on PCM device 3 (front end CS-Voice, hostless, kernel
+    patches 0125-0128). Only the use case of the primary output (USECASE_AUDIO_PLAYBACK_DEEP_BUFFER,
+    out, 48 kHz) may open the playback side of device 0, only the use case of the primary input
+    (USECASE_AUDIO_RECORD, in) its capture side, and only the voice call (USECASE_VOICE_CALL, both
+    directions) device 3; the HAL starts a voice call only when ro.vendor.q20.audio.voice is true.
+    Every other use case gets -1, so the HAL refuses it before it opens anything ("Invalid PCM
+    device id" for an output, "Could not find PCM device id" for an input): no second voice
+    subscription, VoLTE, in-call recording or music, VoIP, offload, FM, HFP, multi-channel,
+    low-latency, compressed or proxy stream.
   device_names: the codec devices the HAL may pick besides the two that have paths use those
     paths, so they play from the speaker or record from the handset microphone instead of
     opening a front end without a back end:
-      outputs (earpiece, wired headset or headphones, the speaker with left and right swapped)
-        -> "speaker";
+      outputs (wired headset or headphones, the speaker with left and right swapped, the
+        in-call speaker) -> "speaker"; the in-call earpiece -> "handset" (the earpiece path);
       mono inputs (the speaker microphone that the HAL picks for apps in communication mode
-        while the speaker plays, voice recognition, camcorder; each with its echo and noise
-        variants) -> "handset-mic".
-    The audio policy offers only the speaker and the built-in microphone, mono, anyway. Two-
+        while the speaker plays, the in-call speaker microphone, voice recognition, camcorder;
+        each with its echo and noise variants) -> "handset-mic".
+    The earpiece itself (SND_DEVICE_OUT_HANDSET) has its own path, "handset". The audio policy
+    offers only the speaker and the built-in microphone, mono, anyway, and the earpiece only in
+    images with the voice gate (ro.vendor.q20.audio.voice=true, the dev flavour). Two-
     channel and dual-microphone devices are deliberately left without an alias: if the HAL ever
     picked one, no back end would be connected and the capture would fail to start instead of
     recording with a channel layout nobody has tested. Remove an alias when that device gets
@@ -54,8 +58,8 @@
         <usecase name="USECASE_AUDIO_HFP_SCO" type="in" id="-1" />
         <usecase name="USECASE_AUDIO_HFP_SCO_WB" type="out" id="-1" />
         <usecase name="USECASE_AUDIO_HFP_SCO_WB" type="in" id="-1" />
-        <usecase name="USECASE_VOICE_CALL" type="out" id="-1" />
-        <usecase name="USECASE_VOICE_CALL" type="in" id="-1" />
+        <usecase name="USECASE_VOICE_CALL" type="out" id="3" />
+        <usecase name="USECASE_VOICE_CALL" type="in" id="3" />
         <usecase name="USECASE_VOICE2_CALL" type="out" id="-1" />
         <usecase name="USECASE_VOICE2_CALL" type="in" id="-1" />
         <usecase name="USECASE_VOLTE_CALL" type="out" id="-1" />
@@ -92,7 +96,8 @@
         <usecase name="USECASE_AUDIO_RECORD_AFE_PROXY" type="in" id="-1" />
     </pcm_ids>
     <device_names>
-        <device name="SND_DEVICE_OUT_HANDSET" alias="speaker" />
+        <device name="SND_DEVICE_OUT_VOICE_HANDSET" alias="handset" />
+        <device name="SND_DEVICE_OUT_VOICE_SPEAKER" alias="speaker" />
         <device name="SND_DEVICE_OUT_SPEAKER_REVERSE" alias="speaker" />
         <device name="SND_DEVICE_OUT_HEADPHONES" alias="speaker" />
         <device name="SND_DEVICE_OUT_SPEAKER_AND_HEADPHONES" alias="speaker" />
@@ -100,6 +105,7 @@
         <device name="SND_DEVICE_IN_SPEAKER_MIC_AEC" alias="handset-mic" />
         <device name="SND_DEVICE_IN_SPEAKER_MIC_NS" alias="handset-mic" />
         <device name="SND_DEVICE_IN_SPEAKER_MIC_AEC_NS" alias="handset-mic" />
+        <device name="SND_DEVICE_IN_VOICE_SPEAKER_MIC" alias="handset-mic" />
         <device name="SND_DEVICE_IN_VOICE_REC_MIC" alias="handset-mic" />
         <device name="SND_DEVICE_IN_VOICE_REC_MIC_NS" alias="handset-mic" />
         <device name="SND_DEVICE_IN_CAMCORDER_MIC" alias="handset-mic" />

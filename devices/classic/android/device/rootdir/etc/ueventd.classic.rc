@@ -66,7 +66,11 @@ firmware_directories /mnt/vendor/q20-firmware/
 # kernels have no /dev/video* and this line does nothing.
 /dev/video*               0660   system     camera
 
-# Modem and GPS: not supported yet. Kept closed.
+# Modem: the kernel's QMUX control devices (CONFIG_Q20_MODEM, boot word q20_modem=cntl or data; the
+# kernel makes them root 0600). rild (user radio) opens /dev/smdcntl0, the only one given to radio;
+# smdcntl1-9 stay root 0600. Other kernels have no such node and this line does nothing. GPS, DIAG and
+# the other SMD channels: kept closed.
+/dev/smdcntl0             0660   radio      radio
 #/dev/smd*                0660   system     system
 #/dev/qmi*                0640   radio      radio
 #/dev/diag                0660   system     oem_2950

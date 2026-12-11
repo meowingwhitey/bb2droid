@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright The bb2droid Authors
+#
+# BlackBerry Classic (Q20): voice of circuit-switched calls in the CAF audio HAL, in
+# /vendor/build.prop. BoardConfig.mk ("Audio") adds this file for the dev flavour only.
+# Without it (or with any value but true) the HAL starts no voice call, loads no CSD client and
+# writes no voice mixer control (android/patches/...-voice-call-property.patch). The kernel side
+# is the boot word q20_audio_voice=on of devices/classic/boot/development.json; without it the
+# card has no CS-Voice front end and a call's audio simply does not start.
+ro.vendor.q20.audio.voice=true

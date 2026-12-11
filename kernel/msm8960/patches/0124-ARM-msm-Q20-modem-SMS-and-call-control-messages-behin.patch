@@ -1,0 +1,234 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ARM: msm: Q20: modem: SMS and call control messages behind
+ q20_modem_allow=
+
+The RIL (libq20-ril) can now send SMS and control calls when its vendor
+properties ro.vendor.q20.ril.sms / ro.vendor.q20.ril.voice are on.  The
+allow-list of patch 0120 refuses both services.  A new boot word opens
+them, one or both, and only the messages the RIL sends:
+
+  q20_modem_allow=off (default) | wms | voice | wms,voice
+
+- CTL get client ID (0x22) also accepts WMS (0x05) or VOICE (0x09) when
+  that service is allowed.
+- WMS: set event report 0x0001 (TLV 0x10), raw send 0x0020 (0x01), raw
+  read 0x0022 (0x01, 0x10), get SMSC address 0x0034 (none), send ack
+  0x0037 (0x01; 0x11).
+- VOICE: indication register 0x0003 (0x13), dial 0x0020 (0x01; 0x11,
+  no call type, emergency category or service type), end call 0x0021
+  (0x01), answer call 0x0022 (0x01), start continuous DTMF 0x0029
+  (0x01), stop continuous DTMF 0x002A (0x01), get all call info 0x002F
+  (none).
+
+Each message may carry only the TLV types listed and must carry the
+ones before the semicolon.  Not allowed in either mode: the WMS MT
+message delivery setting (0x0032), delete, modify tag, set memory
+status, set primary client, set SMSC address (the SMSC on the SIM or
+in NV is BB10's too), reset; VOICE manage calls, burst DTMF,
+supplementary services, USSD and settings.  The modem's MT message
+setting stays as BB10 leaves it (transfer only, no storage), so a
+reboot into BB10 finds the modem's SMS configuration as it left it.  The client-ID
+ownership rules of patch 0120 apply unchanged.
+
+/proc/q20_modem shows the word, and the boot log says which of the two
+services are allowed.  Nothing changes without the word.
+---
+ arch/arm/mach-msm/board-q20-modem.c | 115 ++++++++++++++++++-
+ 1 file changed, 112 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm/mach-msm/board-q20-modem.c b/arch/arm/mach-msm/board-q20-modem.c
+index c532ee1..6006f9f 100644
+--- a/arch/arm/mach-msm/board-q20-modem.c
++++ b/arch/arm/mach-msm/board-q20-modem.c
+@@ -65,6 +65,15 @@
+  * close the driver releases the client IDs the file still holds.  CTL sync
+  * is logged.
+  *
++ * q20_modem_allow=wms, voice or wms,voice (default: neither) adds the SMS
++ * (WMS) and call control (VOICE) messages of the RIL, and only those
++ * (q20_mdm_allowed_opt[]), each with the only TLVs it may carry and the
++ * ones it must: WMS set event report, raw send, raw read, get the SMSC
++ * address, send ack; VOICE indication register, dial, end, answer, start
++ * and stop continuous DTMF, get all call info.  Never: WMS delivery setting,
++ * delete, modify tag, set memory status, set primary client, set SMSC;
++ * VOICE manage calls, burst DTMF, supplementary services, settings.
++ *
+  * With q20_modem= other than off, /dev/mem refuses shared memory, the APCS
+  * IPC page and the A2 BAM (q20_devmem_ok(), called by drivers/char/mem.c),
+  * so a /dev/mem tool and this driver never share a channel.
+@@ -142,11 +151,17 @@
+ #define Q20_QMI_WDS	0x01
+ #define Q20_QMI_DMS	0x02
+ #define Q20_QMI_NAS	0x03
++#define Q20_QMI_WMS	0x05
++#define Q20_QMI_VOICE	0x09
+ #define Q20_QMI_UIM	0x0B
+ #define Q20_QMI_WDA	0x1A
+ 
++#define Q20_MDM_ALLOW_WMS	(1 << 0)	/* q20_modem_allow=wms */
++#define Q20_MDM_ALLOW_VOICE	(1 << 1)	/* q20_modem_allow=voice */
++
+ int q20_mdm_mode;		/* Q20_MDM_OFF, _CNTL, _DATA */
+ bool q20_mdm_early;		/* q20_modem=dataearly: the A2 BAM taken over at arch_initcall */
++static unsigned q20_mdm_allow;	/* Q20_MDM_ALLOW_*: the optional services the allow-list adds */
+ 
+ static int __init q20_mdm_setup(char *p)
+ {
+@@ -165,6 +180,27 @@ static int __init q20_mdm_setup(char *p)
+ }
+ early_param("q20_modem", q20_mdm_setup);
+ 
++/* q20_modem_allow=wms | voice | wms,voice | off (default): see the top of this file. */
++static int __init q20_mdm_allow_setup(char *p)
++{
++	char *w;
++	unsigned allow = 0;
++
++	while (p && (w = strsep(&p, ",")) != NULL) {
++		if (!strcmp(w, "wms"))
++			allow |= Q20_MDM_ALLOW_WMS;
++		else if (!strcmp(w, "voice"))
++			allow |= Q20_MDM_ALLOW_VOICE;
++		else if (strcmp(w, "off")) {
++			pr_warn("q20_modem_allow=%s ignored: wms, voice, wms,voice or off\n", w);
++			return 0;
++		}
++	}
++	q20_mdm_allow = allow;
++	return 0;
++}
++early_param("q20_modem_allow", q20_mdm_allow_setup);
++
+ static const char *const q20_mdm_names[Q20_MDM_NCH] = {
+ 	"DATA5_CNTL", "DATA6_CNTL", "DATA7_CNTL", "DATA8_CNTL", "DATA9_CNTL",
+ 	"DATA12_CNTL", "DATA13_CNTL", "DATA14_CNTL", "DATA15_CNTL", "DATA16_CNTL",
+@@ -300,6 +336,58 @@ static const struct { u8 svc; u16 msg; } q20_mdm_allowed[] = {
+ 	{ Q20_QMI_UIM, 0x0020 }, { Q20_QMI_UIM, 0x0021 }, { Q20_QMI_UIM, 0x0024 }, { Q20_QMI_UIM, 0x002F },
+ };
+ 
++/*
++ * With q20_modem_allow= (default: none of these): the SMS and call control messages of the RIL
++ * (libq20-ril with ro.vendor.q20.ril.sms / ro.vendor.q20.ril.voice on, its source 2026-12-11), each
++ * with the TLV types it may carry (tlvs) and must carry (need).  How the modem delivers MT messages
++ * stays as BB10 leaves it (transfer only, no storage): nothing
++ * here changes it, deletes a stored message, sets the memory status or writes the SMSC.
++ *
++ *   service  message  use                                   TLVs (required ones first)
++ *   WMS      0x0001   set event report: MT messages to      0x10 report MT messages
++ *                     this client (its own setting)
++ *   WMS      0x0020   raw send (SEND_SMS)                   0x01 format, SMSC address and TPDU
++ *   WMS      0x0022   raw read (a message the modem         0x01 storage and index, 0x10 mode
++ *                     stored; read only, left stored)
++ *   WMS      0x0034   get SMSC address                      none
++ *   WMS      0x0037   send ack (SMS_ACKNOWLEDGE)            0x01 transaction, protocol, success;
++ *                                                           0x11 RP and TP cause
++ *   VOICE    0x0003   indication register: call events      0x13 call events
++ *                     to this client (its own setting)
++ *   VOICE    0x0020   dial                                  0x01 number; 0x11 CLIR (no call type,
++ *                                                           emergency category or service type)
++ *   VOICE    0x0021   end call                              0x01 call ID
++ *   VOICE    0x0022   answer call                           0x01 call ID
++ *   VOICE    0x0029   start continuous DTMF                 0x01 call ID and digit
++ *   VOICE    0x002A   stop continuous DTMF                  0x01 call ID
++ *   VOICE    0x002F   get all call info                     none
++ *
++ * CTL get client ID (0x22) then also accepts WMS or VOICE.  Not here: WMS reset, delivery setting (0x32),
++ * delete (0x24), modify tag, set memory status (0x3B), set primary client, set SMSC address (0x35:
++ * the SIM's or NV's SMSC is BB10's too), broadcast settings; VOICE
++ * manage calls, burst DTMF, supplementary services, USSD, settings.  Emergency numbers are refused by
++ * the RIL, not here.
++ */
++static const struct {
++	u8 svc;
++	u16 msg;
++	unsigned allow;		/* Q20_MDM_ALLOW_* */
++	const char *tlvs, *need;
++} q20_mdm_allowed_opt[] = {
++	{ Q20_QMI_WMS, 0x0001, Q20_MDM_ALLOW_WMS, "\x10", "\x10" },
++	{ Q20_QMI_WMS, 0x0020, Q20_MDM_ALLOW_WMS, "\x01", "\x01" },
++	{ Q20_QMI_WMS, 0x0022, Q20_MDM_ALLOW_WMS, "\x01\x10", "\x01\x10" },
++	{ Q20_QMI_WMS, 0x0034, Q20_MDM_ALLOW_WMS, "", "" },
++	{ Q20_QMI_WMS, 0x0037, Q20_MDM_ALLOW_WMS, "\x01\x11", "\x01" },
++	{ Q20_QMI_VOICE, 0x0003, Q20_MDM_ALLOW_VOICE, "\x13", "\x13" },
++	{ Q20_QMI_VOICE, 0x0020, Q20_MDM_ALLOW_VOICE, "\x01\x11", "\x01" },
++	{ Q20_QMI_VOICE, 0x0021, Q20_MDM_ALLOW_VOICE, "\x01", "\x01" },
++	{ Q20_QMI_VOICE, 0x0022, Q20_MDM_ALLOW_VOICE, "\x01", "\x01" },
++	{ Q20_QMI_VOICE, 0x0029, Q20_MDM_ALLOW_VOICE, "\x01", "\x01" },
++	{ Q20_QMI_VOICE, 0x002A, Q20_MDM_ALLOW_VOICE, "\x01", "\x01" },
++	{ Q20_QMI_VOICE, 0x002F, Q20_MDM_ALLOW_VOICE, "", "" },
++};
++
+ static u16 q20_le16(const u8 *p)
+ {
+ 	return p[0] | (p[1] << 8);
+@@ -356,6 +444,8 @@ static int q20_mdm_own_find(struct q20_mdm_ch *ch, u8 svc, u8 cid)
+  *             authentication, user name or password)
+  *   WDS 0x21  0x01 packet data handle (no 0x10 autoconnect)
+  *   WDS 0x4D  0x01 IP family
++ * With q20_modem_allow=, CTL 0x22 also takes WMS or VOICE, and q20_mdm_allowed_opt[] adds its
++ * messages with their TLV rules.
+  * CTL 0x27 (sync: releases every client of the port, BB10's too) is allowed and logged.
+  * Returns 0, -EPERM (not allowed) or -EPROTO (malformed); *rel is set to the index of the
+  * own client ID a release gives back, or -1.
+@@ -365,6 +455,7 @@ static noinline int q20_mdm_qmi_check(struct q20_mdm_ch *ch, const u8 *b, size_t
+ {
+ 	unsigned long flags;
+ 	const u8 *v;
++	const char *need;
+ 	size_t hdr, off;
+ 	unsigned i;
+ 	u16 l;
+@@ -386,8 +477,19 @@ static noinline int q20_mdm_qmi_check(struct q20_mdm_ch *ch, const u8 *b, size_t
+ 	for (i = 0; i < ARRAY_SIZE(q20_mdm_allowed); i++)
+ 		if (q20_mdm_allowed[i].svc == *svc && q20_mdm_allowed[i].msg == *msg)
+ 			break;
+-	if (i == ARRAY_SIZE(q20_mdm_allowed))
+-		return -EPERM;
++	if (i == ARRAY_SIZE(q20_mdm_allowed)) {
++		for (i = 0; i < ARRAY_SIZE(q20_mdm_allowed_opt); i++)
++			if (q20_mdm_allowed_opt[i].svc == *svc && q20_mdm_allowed_opt[i].msg == *msg &&
++			    (q20_mdm_allow & q20_mdm_allowed_opt[i].allow))
++				break;
++		if (i == ARRAY_SIZE(q20_mdm_allowed_opt))
++			return -EPERM;
++		if (!q20_mdm_tlvs_only(b, hdr, n, q20_mdm_allowed_opt[i].tlvs, strlen(q20_mdm_allowed_opt[i].tlvs)))
++			return -EPERM;
++		for (need = q20_mdm_allowed_opt[i].need; *need; need++)
++			if (!q20_mdm_tlv(b, hdr, n, *need, &l))
++				return -EPERM;
++	}
+ 	if (*svc == Q20_QMI_WDS && ((*msg == 0x0020 && !q20_mdm_tlvs_only(b, hdr, n, "\x14\x19\x31", 3)) ||
+ 				    (*msg == 0x0021 && !q20_mdm_tlvs_only(b, hdr, n, "\x01", 1)) ||
+ 				    (*msg == 0x004D && !q20_mdm_tlvs_only(b, hdr, n, "\x01", 1))))
+@@ -396,7 +498,9 @@ static noinline int q20_mdm_qmi_check(struct q20_mdm_ch *ch, const u8 *b, size_t
+ 		return -EPERM;
+ 	if (*svc == Q20_QMI_CTL && *msg == 0x0022) {
+ 		v = q20_mdm_tlv(b, hdr, n, 0x01, &l);
+-		if (!v || l != 1 || !memchr("\x01\x02\x03\x0b\x1a", v[0], 5))
++		if (!v || l != 1 || !(memchr("\x01\x02\x03\x0b\x1a", v[0], 5) ||
++				      (v[0] == Q20_QMI_WMS && (q20_mdm_allow & Q20_MDM_ALLOW_WMS)) ||
++				      (v[0] == Q20_QMI_VOICE && (q20_mdm_allow & Q20_MDM_ALLOW_VOICE))))
+ 			return -EPERM;
+ 	}
+ 	spin_lock_irqsave(&ch->rx_lock, flags);
+@@ -1065,6 +1169,8 @@ static int q20_mdm_proc_show(struct seq_file *m, void *v)
+ 		   q20_mdm_mode == Q20_MDM_CNTL ? "cntl" : "off",
+ 		   q20mdm.irq_on ? "requested" : "not requested", q20mdm.irqs,
+ 		   q20mdm.stopped ? "stopped (panic or restart)" : "running");
++	seq_printf(m, "q20_modem_allow=%s\n", q20_mdm_allow == (Q20_MDM_ALLOW_WMS | Q20_MDM_ALLOW_VOICE) ? "wms,voice" :
++		   q20_mdm_allow == Q20_MDM_ALLOW_WMS ? "wms" : q20_mdm_allow == Q20_MDM_ALLOW_VOICE ? "voice" : "off");
+ 	if (q20mdm.smsm && q20mdm.smsm_n > SMSM_MODEM_STATE)
+ 		seq_printf(m, "smsm: apps 0x%08x modem 0x%08x (read only)\n",
+ 			   __raw_readl(q20mdm.smsm + SMSM_APPS_STATE), __raw_readl(q20mdm.smsm + SMSM_MODEM_STATE));
+@@ -1213,6 +1319,9 @@ static int __init q20_mdm_init(void)
+ 	register_reboot_notifier(&q20_mdm_reboot_nb);
+ 	pr_info("%d of the %d QMUX control channels found; /dev/smdcntl0-9 adopt theirs at the first open (nothing written before)\n",
+ 		found, Q20_MDM_NCH);
++	pr_info("SMS (WMS) %s, call control (VOICE) %s (q20_modem_allow=)\n",
++		q20_mdm_allow & Q20_MDM_ALLOW_WMS ? "allowed" : "refused",
++		q20_mdm_allow & Q20_MDM_ALLOW_VOICE ? "allowed" : "refused");
+ 	if (q20_mdm_mode == Q20_MDM_DATA)
+ 		q20_bd_init();
+ 	return 0;

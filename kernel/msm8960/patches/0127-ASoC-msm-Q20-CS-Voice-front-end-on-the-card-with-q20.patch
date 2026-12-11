@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ASoC: msm: Q20: CS-Voice front end on the card with
+ q20_audio_voice=on
+
+With q20_audio_voice set (q20_audio_voice=on, q20_audio=play and
+CONFIG_SND_SOC_VOICE), the card gets a fourth link as msm8960.c has it:
+CS-Voice, msm-pcm-voice, hostless, PCM device 3.  Opening its playback
+and its capture and preparing both starts the voice of a CS call in the
+DSP; closing both stops it.  The downlink goes out through the
+SLIMBUS_0_RX back end like media, the uplink comes from SLIMBUS_0_TX.
+User space connects them first with "SLIM_0_RX_Voice Mixer CSVoice" and
+"Voice_Tx Mixer SLIM_0_TX_Voice"; the codec's mixer controls choose the
+earpiece (RX1, DAC1, EAR PA, the codec's own EAR output) or the speaker.
+
+The link needs the capture back end: without msm-dai-q6.16385 bound, the
+board closes the voice services again before the card is registered and
+the card leaves the link out, as it leaves out the capture link.  The
+board registers the platform device msm-pcm-voice only in that case, so
+without the word the card is exactly as before (three links, PCM device
+0 only).
+
+The card's late gains-down also lowers "Voice Rx Volume" (and the VoLTE
+and Voice2 ones) to 0, which only stores the value until a call starts.
+---
+ arch/arm/mach-msm/board-q20-audio.c | 23 ++++++++++++++++
+ sound/soc/msm/Kconfig               |  7 +++--
+ sound/soc/msm/q20-classic.c         | 54 +++++++++++++++++++++++++++++++------
+ 3 files changed, 74 insertions(+), 10 deletions(-)
+
+diff --git a/arch/arm/mach-msm/board-q20-audio.c b/arch/arm/mach-msm/board-q20-audio.c
+index 32ce6ae..b0485a1 100644
+--- a/arch/arm/mach-msm/board-q20-audio.c
++++ b/arch/arm/mach-msm/board-q20-audio.c
+@@ -1574,6 +1574,29 @@ static void __init q20_au_play_devices(struct slim_device *sb)
+ 	pr_info("q20: audio: play: %s.%d (SLIMBUS_0_TX, capture): %d, %s\n", msm_cpudai1.name,
+ 		msm_cpudai1.id, rc, !rc && msm_cpudai1.dev.driver ? "bound" :
+ 		"not bound: the card comes up without capture");
++#ifdef CONFIG_SND_SOC_VOICE
++	/*
++	 * Voice needs the capture back end and the voice PCM platform; without
++	 * either the voice services close again before the card looks at
++	 * q20_audio_voice, so the card never waits for a missing platform.
++	 */
++	if (q20_audio_voice) {
++		if (rc || !msm_cpudai1.dev.driver) {
++			q20_audio_voice = false;
++			pr_err("q20: audio: voice: closed again: no capture back end\n");
++		} else {
++			rc = platform_device_register(&msm_voice);
++			if (rc || !msm_voice.dev.driver) {
++				q20_audio_voice = false;
++				pr_err("q20: audio: voice: closed again: %s.%d: %d, %s\n", msm_voice.name,
++				       msm_voice.id, rc, rc ? "not registered" : "not bound");
++			} else {
++				pr_info("q20: audio: voice: %s registered (the CS-Voice front end's platform)\n",
++					msm_voice.name);
++			}
++		}
++	}
++#endif
+ 	q20_au_card_device.dev.platform_data = (void *)(w->idbyte[0] == 1 ? "tabla1x_codec" : "tabla_codec");
+ 	rc = platform_device_register(&q20_au_card_device);
+ 	q20_au_card = !rc;
+diff --git a/sound/soc/msm/Kconfig b/sound/soc/msm/Kconfig
+index a63bd36..d7b1fab 100644
+--- a/sound/soc/msm/Kconfig
++++ b/sound/soc/msm/Kconfig
+@@ -151,8 +151,11 @@ config SND_SOC_Q20_CLASSIC
+ 	  SLIMbus TX port: the handset and second microphones (AMIC4 and
+ 	  AMIC3), one or two channels.  Every gain starts at its lowest
+ 	  value; the speaker amplifier follows the speaker path once
+-	  q20_audio_amp= names its pin.  No voice: q6voice.c is not built
+-	  (q20-voice-off.c answers msm-pcm-routing.c instead).
++	  q20_audio_amp= names its pin.  Voice: with SND_SOC_VOICE and
++	  q20_audio_voice=on, the CS-Voice front end (PCM device 3) for the
++	  circuit-switched calls of the modem, through the same two AFE ports
++	  alone; without SND_SOC_VOICE q6voice.c is not built and
++	  q20-voice-off.c answers msm-pcm-routing.c instead.
+ 	  Bound only when the board registers its device.
+ 
+ config SND_SOC_MSM8960
+diff --git a/sound/soc/msm/q20-classic.c b/sound/soc/msm/q20-classic.c
+index 2930ff7..3f626a4 100644
+--- a/sound/soc/msm/q20-classic.c
++++ b/sound/soc/msm/q20-classic.c
+@@ -29,6 +29,20 @@
+  *     registered without it (playback only), so the speaker never depends
+  *     on the capture side (q20_snd_tx_dai_bound()).
+  *
++ * A fourth link with q20_audio_voice (q20_audio_voice=on, board-q20-audio.c,
++ * and CONFIG_SND_SOC_VOICE), only when the capture link is there too:
++ *   CS-Voice (front end, PCM device 3): msm-pcm-voice, hostless (no data
++ *     goes through the PCM).  Opening its playback and its capture and
++ *     preparing both makes q6voice.c join the modem's voice manager in the
++ *     DSP as a passive control client and connect a vocproc to the card's
++ *     AFE ports; closing both disconnects it.  User space first sets
++ *     "SLIM_0_RX_Voice Mixer CSVoice" and "Voice_Tx Mixer SLIM_0_TX_Voice"
++ *     (q6voice.c refuses to start otherwise, and refuses every AFE port
++ *     but 0x4000 and 0x4001).  The downlink leaves through SLIMBUS_0_RX
++ *     like media; the codec's mixer controls choose the earpiece (RX1 ->
++ *     DAC1 -> EAR PA -> EAR, the codec's own output, no amplifier) or the
++ *     speaker.  The uplink comes from SLIMBUS_0_TX (one channel).
++ *
+  * The microphones [static: BB10's codec sequences for its handset and
+  * speakerphone microphone devices]: the handset microphone on AMIC4 with
+  * MIC BIAS2, the second one on AMIC3 with MIC BIAS3, both biases external
+@@ -68,7 +82,8 @@
+  * stream.
+  *
+  * Not here: headset detection and the headset microphone (the headset chip
+- * does both), the earpiece, voice (q20-voice-off.c), the PMIC, any GPIO.
++ * does both), voice without q20_audio_voice (q20-voice-off.c when the voice
++ * driver is not built), the PMIC, any GPIO.
+  * The capture side switches no GPIO: BB10 switches none for its
+  * microphone paths either.
+  */
+@@ -99,7 +114,7 @@
+ #define Q20_SND_TX_CH_MAX	2	/* handset and second microphone */
+ #define Q20_SND_MCLK_HZ		12288000	/* TABLA_EXT_CLK_RATE of msm8960.c */
+ 
+-enum { Q20_SND_FE, Q20_SND_BE_RX, Q20_SND_BE_TX };
++enum { Q20_SND_FE, Q20_SND_BE_RX, Q20_SND_BE_TX, Q20_SND_FE_VOICE };
+ 
+ static unsigned int q20_snd_tx_ch = 1;	/* "SLIM_0_TX Channels" */
+ 
+@@ -400,6 +415,22 @@ static struct snd_soc_dai_link q20_snd_links[] = {
+ 		.be_hw_params_fixup = q20_snd_tx_fixup,
+ 		.ops = &q20_snd_tx_ops,
+ 	},
++#ifdef CONFIG_SND_SOC_VOICE
++	{
++		.name = "Q20 CS-Voice",
++		.stream_name = "CS-Voice",
++		.cpu_dai_name = "CS-VOICE",
++		.platform_name = "msm-pcm-voice",
++		.dynamic = 1,
++		.codec_dai_name = "snd-soc-dummy-dai",
++		.codec_name = "snd-soc-dummy",
++		.trigger = {SND_SOC_DPCM_TRIGGER_POST, SND_SOC_DPCM_TRIGGER_POST},
++		.no_host_mode = SND_SOC_DAI_LINK_NO_HOST,
++		.ignore_suspend = 1,
++		.ignore_pmdown_time = 1,
++		.be_id = MSM_FRONTEND_DAI_CS_VOICE,
++	},
++#endif
+ };
+ 
+ static bool q20_snd_is_gain(const char *name)
+@@ -487,7 +518,7 @@ static bool q20_snd_tx_dai_bound(void)
+ static int __devinit q20_snd_probe(struct platform_device *pdev)
+ {
+ 	const char *codec = pdev->dev.platform_data;
+-	bool tx;
++	bool tx, voice = false;
+ 	int rc;
+ 
+ 	if (!codec || (strcmp(codec, "tabla_codec") && strcmp(codec, "tabla1x_codec"))) {
+@@ -496,14 +527,21 @@ static int __devinit q20_snd_probe(struct platform_device *pdev)
+ 	}
+ 	q20_snd_links[Q20_SND_BE_RX].codec_name = codec;
+ 	q20_snd_links[Q20_SND_BE_TX].codec_name = codec;
+-	BUILD_BUG_ON(Q20_SND_BE_TX != ARRAY_SIZE(q20_snd_links) - 1);
+ 	tx = q20_snd_tx_dai_bound();
+-	q20_snd_card.num_links = tx ? ARRAY_SIZE(q20_snd_links) : Q20_SND_BE_TX;
++#ifdef CONFIG_SND_SOC_VOICE
++	BUILD_BUG_ON(Q20_SND_FE_VOICE != ARRAY_SIZE(q20_snd_links) - 1);
++	voice = tx && q20_audio_voice;
++#else
++	BUILD_BUG_ON(Q20_SND_BE_TX != ARRAY_SIZE(q20_snd_links) - 1);
++#endif
++	/* The links are left out from the end: voice needs capture, which the speaker does not. */
++	q20_snd_card.num_links = voice ? Q20_SND_FE_VOICE + 1 : tx ? Q20_SND_BE_TX + 1 : Q20_SND_BE_TX;
+ 	q20_snd_card.dev = &pdev->dev;
+ 	rc = snd_soc_register_card(&q20_snd_card);
+-	dev_info(&pdev->dev, "card registered for %s, %s: %d (it completes when the codec, the DSP's DAIs and the PCM platforms are there)\n",
++	dev_info(&pdev->dev, "card registered for %s, %s%s: %d (it completes when the codec, the DSP's DAIs and the PCM platforms are there)\n",
+ 		 codec, tx ? "playback and capture" :
+-		 "playback only (msm-dai-q6.16385 not bound: no capture back end)", rc);
++		 "playback only (msm-dai-q6.16385 not bound: no capture back end)",
++		 voice ? ", CS voice front end (PCM device 3)" : q20_audio_voice ? ", no voice (no capture back end)" : "", rc);
+ 	return rc;
+ }
+ 
+@@ -533,5 +571,5 @@ static int __init q20_snd_init(void)
+ }
+ module_init(q20_snd_init);
+ 
+-MODULE_DESCRIPTION("BlackBerry Classic speaker and microphone card through the audio DSP (test)");
++MODULE_DESCRIPTION("BlackBerry Classic speaker, microphone and CS voice card through the audio DSP (test)");
+ MODULE_LICENSE("GPL v2");

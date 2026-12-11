@@ -1,0 +1,304 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ARM: msm: qdsp6v2: Q20: q20_audio_voice=on opens the DSP's
+ voice services for CS calls
+
+The APR transport of the adopted DSP channel (apr_tal_q20.c) has sent
+nothing but CORE, AFE, ASM and ADM packets so far.  A circuit-switched
+call of the modem needs the DSP's voice services as well: q6voice.c
+joins the modem's MVM and CVS as a passive control client and connects
+a vocproc (CVP) to the card's AFE ports.
+
+A new boot word, q20_audio_voice=on (default off), opens exactly that.
+board-q20-audio.c sets q20_audio_voice before it registers the card's
+devices, and only with q20_audio=play and the voice driver built
+(CONFIG_SND_SOC_VOICE); otherwise it logs why voice stays closed.  The
+transport then lets these commands through, and nothing else of MVM,
+CVS or CVP:
+
+  MVM  0x000110FF create passive control, 0x0001123E attach vocproc,
+       0x0001123F detach vocproc, 0x00011190 start voice,
+       0x00011191 standby voice, 0x00011192 stop voice,
+       0x00011196 set TTY mode, 0x00011243 set wide voice
+  CVS  0x00011140 create passive control, 0x00011022 set mute,
+       0x00011103 set UI property
+  CVP  0x000100C3 create full control, 0x000100C4 set device,
+       0x000100C6 enable, 0x000110E1 disable,
+       0x000110EE set RX volume index, 0x000110EF set mute,
+       0x0001003C destroy
+
+The two CVP commands that name AFE ports (create full control and set
+device) go out only with TX 0x4001 and RX 0x4000, the card's
+SLIMBUS_0_TX and SLIMBUS_0_RX.  Still refused: VSM and VPM, full control
+of MVM or CVS (VoIP), attaching streams, calibration memory (map, unmap,
+register), the external echo reference, in-call music and recording,
+the real-time calibration commands, every other opcode, the test client
+and the modem.  The client and destination checks of apr_tal_open() are
+unchanged: the voice services are entries of the DSP's audio client.
+
+Without the word nothing changes: the transport refuses MVM, CVS and
+CVP as before.
+---
+ arch/arm/mach-msm/Kconfig                  |  5 +-
+ arch/arm/mach-msm/board-q20-audio.c        | 49 +++++++++++++++
+ arch/arm/mach-msm/include/mach/q20_audio.h | 10 +++
+ arch/arm/mach-msm/qdsp6v2/apr_tal_q20.c    | 98 ++++++++++++++++++++++++++++--
+ 4 files changed, 157 insertions(+), 5 deletions(-)
+
+diff --git a/arch/arm/mach-msm/Kconfig b/arch/arm/mach-msm/Kconfig
+index e4fb858..f06431c 100644
+--- a/arch/arm/mach-msm/Kconfig
++++ b/arch/arm/mach-msm/Kconfig
+@@ -1463,7 +1463,10 @@ config Q20_AUDIO_PLAY
+ 	  registers the sound card of SND_SOC_Q20_CLASSIC with every gain at
+ 	  its lowest.  The speaker amplifier has a separate switch, off at
+ 	  boot, that refuses until its pin is given.  The DSP is never loaded,
+-	  stopped or restarted; nothing is sent to the modem; no voice.
++	  stopped or restarted; nothing is sent to the modem.  Voice only
++	  with q20_audio_voice=on and SND_SOC_VOICE: the DSP's voice services
++	  then take the commands of a circuit-switched call of the modem
++	  (apr_tal_q20.c), through the card's AFE ports alone.
+ 	  Without one of these switch values nothing of this is touched.
+ 	  See arch/arm/mach-msm/board-q20-audio.c.
+ 
+diff --git a/arch/arm/mach-msm/board-q20-audio.c b/arch/arm/mach-msm/board-q20-audio.c
+index c317e5c..32ce6ae 100644
+--- a/arch/arm/mach-msm/board-q20-audio.c
++++ b/arch/arm/mach-msm/board-q20-audio.c
+@@ -166,6 +166,14 @@
+  *
+  * No RPM request is made: the base tree's audio drivers make none, and the
+  * one RPM clock under PLL4 (PXO) runs whenever the CPU does.
++ *
++ * Voice of circuit-switched calls (q20_audio_voice=on, default off; with
++ * q20_audio=play and CONFIG_SND_SOC_VOICE only): before the card's devices
++ * are registered, q20_audio_voice is set.  The APR transport then lets the
++ * commands of such a call through to the DSP's voice services MVM, CVS and
++ * CVP (apr_tal_q20.c), and the card gets the CS-Voice front end.  Nothing
++ * is sent to the modem: its voice manager in the DSP is only joined as a
++ * passive control client (sound/soc/msm/qdsp6/q6voice.c).
+  */
+ #include <linux/kernel.h>
+ #include <linux/init.h>
+@@ -397,6 +405,29 @@ static int __init q20_au_amp_setup(char *p)
+ }
+ early_param("q20_audio_amp", q20_au_amp_setup);
+ 
++#ifdef CONFIG_Q20_AUDIO_PLAY
++/*
++ * q20_audio_voice=on|off (default off): the voice of circuit-switched calls
++ * through the DSP.  It acts only with q20_audio=play and the voice driver
++ * built (CONFIG_SND_SOC_VOICE): q20_au_voice_decide() then sets
++ * q20_audio_voice before the card's devices are registered.
++ */
++static bool q20_au_voice_word;
++bool q20_audio_voice;
++
++static int __init q20_au_voice_setup(char *p)
++{
++	if (p && !strcmp(p, "on"))
++		q20_au_voice_word = true;
++	else if (p && !strcmp(p, "off"))
++		q20_au_voice_word = false;
++	else
++		pr_warn("q20: audio: q20_audio_voice=%s ignored: on or off\n", p ? p : "");
++	return 0;
++}
++early_param("q20_audio_voice", q20_au_voice_setup);
++#endif
++
+ /* ---- PMIC ----------------------------------------------------------------- */
+ 
+ static struct device *q20_au_ssbi;
+@@ -1497,6 +1528,21 @@ static struct platform_device q20_au_card_device = {
+ 	.id = -1,
+ };
+ 
++/* q20_audio=play, before the card's devices: open the DSP's voice services, or say why not. */
++static void __init q20_au_voice_decide(void)
++{
++	if (!q20_au_voice_word) {
++		pr_info("q20: audio: voice: closed (q20_audio_voice=on opens the CS voice of the modem through the DSP)\n");
++		return;
++	}
++	if (!IS_ENABLED(CONFIG_SND_SOC_VOICE)) {
++		pr_err("q20: audio: voice: q20_audio_voice=on ignored: this kernel has no voice driver (CONFIG_SND_SOC_VOICE)\n");
++		return;
++	}
++	q20_audio_voice = true;
++	pr_info("q20: audio: voice: open: the DSP's MVM, CVS and CVP take the commands of a CS call (apr_tal_q20.c), AFE ports 0x4000 and 0x4001 only\n");
++}
++
+ static void __init q20_au_play_devices(struct slim_device *sb)
+ {
+ 	struct wcd9xxx *w = slim_get_devicedata(sb);
+@@ -1509,6 +1555,7 @@ static void __init q20_au_play_devices(struct slim_device *sb)
+ 		pr_err("q20: audio: play: codec not bound: no sound card\n");
+ 		return;
+ 	}
++	q20_au_voice_decide();
+ 	clkdev_add_table(q20_au_play_clocks, ARRAY_SIZE(q20_au_play_clocks));
+ 	for (i = 0; i < ARRAY_SIZE(devs); i++) {
+ 		rc = platform_device_register(devs[i]);
+@@ -1567,6 +1614,8 @@ static int __init q20_au_init(void)
+ 		if (q20_au_dsp())
+ 			return 0;
+ 		if (q20_au_mode == Q20_AU_DSP) {
++			if (q20_au_voice_word)
++				pr_warn("q20: audio: voice: q20_audio_voice=on ignored: it needs q20_audio=play\n");
+ 			pr_info("q20: audio: done (q20_audio=dsp): channel adopted and the DSP answered; no SLIMbus, no codec, no card\n");
+ 			return 0;
+ 		}
+diff --git a/arch/arm/mach-msm/include/mach/q20_audio.h b/arch/arm/mach-msm/include/mach/q20_audio.h
+index 453d07a..40b71bf 100644
+--- a/arch/arm/mach-msm/include/mach/q20_audio.h
++++ b/arch/arm/mach-msm/include/mach/q20_audio.h
+@@ -74,6 +74,16 @@ extern bool msm_slim_q20_sat_cap;
+ int q20_audio_amp_dapm(bool on, bool settle);
+ 
+ /*
++ * board-q20-audio.c (CONFIG_Q20_AUDIO_PLAY): true once q20_audio_voice=on,
++ * q20_audio=play and the voice driver (CONFIG_SND_SOC_VOICE) all hold and
++ * the card's devices are about to be registered.  apr_tal_q20.c then lets
++ * the commands of a circuit-switched call through to the DSP's voice
++ * services MVM, CVS and CVP; the card gets its CS-Voice front end.  False
++ * otherwise, and never set again once false at that point.
++ */
++extern bool q20_audio_voice;
++
++/*
+  * apr_tal_q20.c (CONFIG_Q20_AUDIO_PLAY): adopt the shared-memory channel
+  * "apr_audio_svc" that BB10 left open to the audio DSP, and log its state.
+  */
+diff --git a/arch/arm/mach-msm/qdsp6v2/apr_tal_q20.c b/arch/arm/mach-msm/qdsp6v2/apr_tal_q20.c
+index 6c4a9bc..2a565ef 100644
+--- a/arch/arm/mach-msm/qdsp6v2/apr_tal_q20.c
++++ b/arch/arm/mach-msm/qdsp6v2/apr_tal_q20.c
+@@ -40,6 +40,19 @@
+  * refused here, whatever a caller asks; apr_tal_open() refuses the voice
+  * client and the modem destination.
+  *
++ * One exception, for the circuit-switched calls of the modem: once
++ * board-q20-audio.c has set q20_audio_voice (q20_audio_voice=on with
++ * q20_audio=play and the voice driver built), the voice services MVM, CVS
++ * and CVP of the DSP are open too, but only for the commands q6voice.c
++ * sends for such a call (q20_apr_voice_ops[]): the passive control of the
++ * modem's MVM and CVS, the vocproc of CVP, start, standby and stop, mute,
++ * volume index, TTY, wide voice and the user interface properties.  The two
++ * CVP commands that name AFE ports go out only with the ports of the card,
++ * SLIMBUS_0_TX (0x4001) and SLIMBUS_0_RX (0x4000).  Still refused: VSM, VPM,
++ * full control of MVM or CVS (VoIP), attaching streams, calibration memory
++ * (map, unmap, register), the external echo reference, in-call music and
++ * recording, every other opcode and the modem.
++ *
+  * Packets the DSP wrote for QNX and nobody read are read and dropped when
+  * attaching (before any APR service exists), and counted in the log.
+  *
+@@ -277,7 +290,79 @@ static irqreturn_t q20_apr_irq(int irq, void *data)
+ 
+ /* ---- sending ------------------------------------------------------------------ */
+ 
+-static bool q20_apr_allowed(const struct apr_hdr *h)
++/*
++ * The voice commands that may go out with q20_audio_voice (the opcodes of
++ * sound/soc/msm/qdsp6/q6voice.h; for each, the q6voice.c function that sends
++ * it).  ports: the command names AFE ports, which must be the card's.
++ */
++enum { Q20_APR_PORTS_NONE, Q20_APR_PORTS_CREATE, Q20_APR_PORTS_DEVICE };
++
++static const struct {
++	u8 svc;
++	u8 ports;
++	u32 opcode;
++} q20_apr_voice_ops[] = {
++	/* MVM, the modem's voice manager: passive control only */
++	{ APR_SVC_ADSP_MVM, 0, 0x000110FF },	/* VSS_IMVM_CMD_CREATE_PASSIVE_CONTROL_SESSION: voice_create_mvm_cvs_session */
++	{ APR_SVC_ADSP_MVM, 0, 0x0001123E },	/* VSS_IMVM_CMD_ATTACH_VOCPROC: voice_send_attach_vocproc_cmd */
++	{ APR_SVC_ADSP_MVM, 0, 0x0001123F },	/* VSS_IMVM_CMD_DETACH_VOCPROC: voice_destroy_vocproc */
++	{ APR_SVC_ADSP_MVM, 0, 0x00011190 },	/* VSS_IMVM_CMD_START_VOICE: voice_send_start_voice_cmd, voc_resume_voice_call */
++	{ APR_SVC_ADSP_MVM, 0, 0x00011191 },	/* VSS_IMVM_CMD_STANDBY_VOICE: voc_standby_voice_call */
++	{ APR_SVC_ADSP_MVM, 0, 0x00011192 },	/* VSS_IMVM_CMD_STOP_VOICE: voice_send_stop_voice_cmd */
++	{ APR_SVC_ADSP_MVM, 0, 0x00011196 },	/* VSS_ISTREAM_CMD_SET_TTY_MODE: voice_send_tty_mode_cmd */
++	{ APR_SVC_ADSP_MVM, 0, 0x00011243 },	/* VSS_IWIDEVOICE_CMD_SET_WIDEVOICE: voice_send_set_widevoice_enable_cmd */
++	/* CVS, the modem's voice stream: passive control only */
++	{ APR_SVC_ADSP_CVS, 0, 0x00011140 },	/* VSS_ISTREAM_CMD_CREATE_PASSIVE_CONTROL_SESSION: voice_create_mvm_cvs_session */
++	{ APR_SVC_ADSP_CVS, 0, 0x00011022 },	/* VSS_ISTREAM_CMD_SET_MUTE: voice_send_mute_cmd */
++	{ APR_SVC_ADSP_CVS, 0, 0x00011103 },	/* VSS_ICOMMON_CMD_SET_UI_PROPERTY: voice_send_set_pp_enable_cmd */
++	/* CVP, the vocproc between the card's AFE ports and the voice stream */
++	{ APR_SVC_ADSP_CVP, Q20_APR_PORTS_CREATE, 0x000100C3 },	/* VSS_IVOCPROC_CMD_CREATE_FULL_CONTROL_SESSION: voice_setup_vocproc */
++	{ APR_SVC_ADSP_CVP, Q20_APR_PORTS_DEVICE, 0x000100C4 },	/* VSS_IVOCPROC_CMD_SET_DEVICE: voice_send_set_device_cmd */
++	{ APR_SVC_ADSP_CVP, 0, 0x000100C6 },	/* VSS_IVOCPROC_CMD_ENABLE: voice_send_enable_vocproc_cmd */
++	{ APR_SVC_ADSP_CVP, 0, 0x000110E1 },	/* VSS_IVOCPROC_CMD_DISABLE: voice_send_disable_vocproc_cmd */
++	{ APR_SVC_ADSP_CVP, 0, 0x000110EE },	/* VSS_IVOCPROC_CMD_SET_RX_VOLUME_INDEX: voice_send_vol_index_cmd */
++	{ APR_SVC_ADSP_CVP, 0, 0x000110EF },	/* VSS_IVOCPROC_CMD_SET_MUTE: voice_send_rx_device_mute_cmd */
++	{ APR_SVC_ADSP_CVP, 0, 0x0001003C },	/* APRV2_IBASIC_CMD_DESTROY_SESSION: voice_destroy_vocproc */
++};
++
++#define Q20_APR_AFE_SLIMBUS_0_RX	0x4000
++#define Q20_APR_AFE_SLIMBUS_0_TX	0x4001
++
++/*
++ * The AFE ports a vocproc command names (q6voice.h, both payloads packed):
++ * CREATE_FULL_CONTROL: u16 direction, u32 tx_port_id, u32 tx_topology_id,
++ * u32 rx_port_id, ...; SET_DEVICE: u32 tx_port_id, u32 tx_topology_id,
++ * u32 rx_port_id, ...  Only the card's two ports pass.
++ */
++static bool q20_apr_voice_ports(const struct apr_hdr *h, int len, u8 kind)
++{
++	u32 hlen = ((h->hdr_field >> 4) & 0xF) * 4;
++	u32 off = hlen + (kind == Q20_APR_PORTS_CREATE ? 2 : 0);
++	u32 tx, rx;
++
++	if (hlen < sizeof(*h) || len < 0 || (u32)len < off + 12)
++		return false;
++	memcpy(&tx, (const u8 *)h + off, sizeof(tx));
++	memcpy(&rx, (const u8 *)h + off + 8, sizeof(rx));
++	return tx == Q20_APR_AFE_SLIMBUS_0_TX && rx == Q20_APR_AFE_SLIMBUS_0_RX;
++}
++
++static bool q20_apr_voice_allowed(const struct apr_hdr *h, int len)
++{
++	int i;
++
++	if (!q20_audio_voice)
++		return false;
++	for (i = 0; i < ARRAY_SIZE(q20_apr_voice_ops); i++) {
++		if (q20_apr_voice_ops[i].svc != h->dest_svc || q20_apr_voice_ops[i].opcode != h->opcode)
++			continue;
++		return q20_apr_voice_ops[i].ports == Q20_APR_PORTS_NONE ||
++			q20_apr_voice_ports(h, len, q20_apr_voice_ops[i].ports);
++	}
++	return false;
++}
++
++static bool q20_apr_allowed(const struct apr_hdr *h, int len)
+ {
+ 	if (h->dest_domain != APR_DOMAIN_ADSP)
+ 		return false;
+@@ -287,6 +372,10 @@ static bool q20_apr_allowed(const struct apr_hdr *h)
+ 	case APR_SVC_ASM:
+ 	case APR_SVC_ADM:
+ 		return true;
++	case APR_SVC_ADSP_MVM:
++	case APR_SVC_ADSP_CVS:
++	case APR_SVC_ADSP_CVP:
++		return q20_apr_voice_allowed(h, len);
+ 	default:
+ 		return false;
+ 	}
+@@ -344,10 +433,11 @@ int apr_tal_write(struct apr_svc_ch_dev *apr_ch, void *data, int len)
+ 
+ 	if (apr_ch != &q20_apr_ch || !data || len < (int)sizeof(*h) || len > APR_MAX_BUF)
+ 		return -EINVAL;
+-	if (!q20_apr_allowed(h)) {
++	if (!q20_apr_allowed(h, len)) {
+ 		q20apr.refused++;
+-		pr_err_ratelimited("refused a packet for domain %u service %u opcode 0x%08x: only the DSP's CORE, AFE, ASM and ADM services\n",
+-				   h->dest_domain, h->dest_svc, h->opcode);
++		pr_err_ratelimited("refused a packet for domain %u service %u opcode 0x%08x: only the DSP's CORE, AFE, ASM and ADM services%s\n",
++				   h->dest_domain, h->dest_svc, h->opcode,
++				   q20_audio_voice ? ", and the listed CS voice commands of MVM, CVS and CVP (AFE ports 0x4000/0x4001)" : "");
+ 		return -EPERM;
+ 	}
+ 	do {

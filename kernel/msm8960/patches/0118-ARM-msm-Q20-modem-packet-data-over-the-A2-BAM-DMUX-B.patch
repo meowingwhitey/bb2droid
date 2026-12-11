@@ -1,0 +1,1119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ARM: msm: Q20: modem packet data over the A2 BAM-DMUX BB10
+ left running (q20_modem=data)
+
+BB10 runs the A2 BAM-DMUX with the same protocol as bam_dmux.c on the
+same hardware (A2 BAM 0x124C2000, pipe 4 uplink, pipe 5 downlink, the
+8-byte DMUX header with magic 0x33fc), but sets the applications A2
+power vote once and flips the ack once, sends OPEN only as command 4
+and never CLOSE, and never lets the A2 power-collapse; the phone after
+the handoff shows SMSM 0x0800080b (applications) and 0x0800882b
+(modem), and the modem keeps BB10's packet data call on channel 0.
+bam_dmux.c would reset the whole BAM, assume a zeroed SMSM word and
+withdraw the vote after every idle second; it is not built.
+
+board-q20-bamdmux.c, with q20_modem=data, does what BB10 does:
+
+- At late_initcall the buffers are allocated and the BAM mapped, not
+  touched.  At the first "up" of rmnet0 (with q20_modem=dataearly at
+  arch_initcall, so that the A2 stops writing into QNX's buffers
+  sooner), after read-only checks (modem SMSM 0x2 set and 0x40
+  clear, applications 0x2 set, a BAM REVISION BB10 accepts, BAM_EN,
+  pipes 4 and 5 as BB10 sets them up or off) and after every buffer is
+  allocated: pipes 4 and 5 off (the A2 stops writing into the buffers
+  QNX had posted, now Linux memory), then both set up again as
+  bam_pipe_init() does with our own 2 KiB descriptor FIFOs and 32
+  receive buffers of 2 KiB, and the BAM interrupt (SPI 209, level).
+  Every BAM write goes through q20_bd_w(), which only accepts the
+  registers of pipes 4 and 5, the EE 0 source mask and the global
+  IRQ_CLR.  No SMSM write, no global BAM reset, no other pipe.
+- From the takeover on, downlink frames are read and dropped unless
+  rmnet0 is up in raw IP mode, so the A2 never stalls.
+- rmnet0 (DMUX channel 0) follows msm_rmnet_bam.c: Ethernet mode at
+  first, RMNET_IOCTL_SET_LLP_IP for raw IP (ARPHRD_RAWIP),
+  RMNET_IOCTL_SET_QOS_ENABLE for the 6-byte QoS header on uplink (a
+  downlink QoS header is removed if one comes).  "up" sends OPEN
+  (command 4) for channel 0; "down" only stops the queue.  Carrier is
+  on while the path is attached and the modem has not closed channel 0.
+- Fail-safe: the modem's SMSM 0x2 must still be set and 0x40 clear
+  before every BAM access, else the BAM is never touched again.  A BAM
+  or pipe error, an offset outside the FIFO or eight bad DMUX frames in
+  a row switch pipes 4 and 5 off and stop the path until the next boot;
+  DMA memory is never freed.  At a panic only the interrupt is
+  disabled; at a restart pipes 4 and 5 are switched off.
+
+/proc/q20_modem shows the BAM as found, the pipe offsets and counters.
+board-q20-modem.c accepts q20_modem=dataearly.
+---
+ arch/arm/mach-msm/Kconfig                  |  13 +-
+ arch/arm/mach-msm/Makefile                 |   2 +-
+ arch/arm/mach-msm/board-q20-bamdmux.c      | 938 +++++++++++++++++++++++++++++
+ arch/arm/mach-msm/board-q20-modem.c        |  15 +-
+ arch/arm/mach-msm/include/mach/q20_modem.h |  11 +-
+ 5 files changed, 965 insertions(+), 14 deletions(-)
+ create mode 100644 arch/arm/mach-msm/board-q20-bamdmux.c
+
+diff --git a/arch/arm/mach-msm/Kconfig b/arch/arm/mach-msm/Kconfig
+index 4b0f5bd..e4fb858 100644
+--- a/arch/arm/mach-msm/Kconfig
++++ b/arch/arm/mach-msm/Kconfig
+@@ -1641,10 +1641,10 @@ config Q20_STANDBY
+ 	  initramfs built in.
+ 
+ config Q20_MODEM
+-	bool "Q20: QMUX control channels of the modem BB10 left running (test aid)"
++	bool "Q20: QMUX control channels and packet data of the modem BB10 left running (test aid)"
+ 	depends on INITRAMFS_SOURCE="/src/q20-initramfs-test/initramfs.list"
+ 	depends on MACH_BB_CLASSIC && MSM_SMD && MSM_N_WAY_SMSM
+-	depends on !MSM_SMD_PKT && !MSM_RMNET
++	depends on !MSM_SMD_PKT && !MSM_RMNET && !MSM_BAM_DMUX && !MSM_RMNET_BAM
+ 	help
+ 	  Builds board-q20-modem.c.  q20_modem=cntl offers the ten QMUX
+ 	  control channels BB10's QMUX server left OPENED to the modem
+@@ -1657,8 +1657,13 @@ config Q20_MODEM
+ 	  the file's allow-list (no voice, SMS, SIM PIN or operating mode).
+ 	  The modem is never loaded, stopped or restarted.  smd_pkt.c and
+ 	  msm_rmnet.c, which would load the modem when opened, are not
+-	  built with this option.  Visible only with the test initramfs
+-	  built in.
++	  built with this option.
++	  q20_modem=data also takes over the A2 BAM-DMUX pipes 4 and 5 the
++	  way BB10 runs them (board-q20-bamdmux.c: no SMSM write, no global
++	  BAM reset, OPEN as command 4, never CLOSE) and offers rmnet0 on
++	  DMUX channel 0 with msm_rmnet_bam.c's ioctls (raw IP, QoS header).
++	  bam_dmux.c and msm_rmnet_bam.c are not built with this option.
++	  Visible only with the test initramfs built in.
+ 
+ endif
+ 
+diff --git a/arch/arm/mach-msm/Makefile b/arch/arm/mach-msm/Makefile
+index a8a3ac2..75ef134 100644
+--- a/arch/arm/mach-msm/Makefile
++++ b/arch/arm/mach-msm/Makefile
+@@ -365,7 +365,7 @@ obj-$(CONFIG_Q20_CAMERA_CAPTURE) += board-q20-camera-capture.o
+ obj-$(CONFIG_Q20_CPUFREQ_MUX) += board-q20-cpufreq.o
+ obj-$(CONFIG_Q20_SCREENOFF) += board-q20-screenoff.o
+ obj-$(CONFIG_Q20_STANDBY) += board-q20-standby.o
+-obj-$(CONFIG_Q20_MODEM) += board-q20-modem.o
++obj-$(CONFIG_Q20_MODEM) += board-q20-modem.o board-q20-bamdmux.o
+ 
+ CFLAGS_msm_vibrator.o += -Idrivers/staging/android
+ CFLAGS_board-9615.o += -Idrivers/usb/gadget
+diff --git a/arch/arm/mach-msm/board-q20-bamdmux.c b/arch/arm/mach-msm/board-q20-bamdmux.c
+new file mode 100644
+index 0000000..9ebe26d
+--- /dev/null
++++ b/arch/arm/mach-msm/board-q20-bamdmux.c
+@@ -0,0 +1,938 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Copyright The bb2droid Authors */
++/*
++ * BlackBerry Classic (Q20): the modem's packet data path, A2 BAM-DMUX, taken
++ * over as BB10 left it, and rmnet0 on DMUX channel 0 (CONFIG_Q20_MODEM,
++ * q20_modem=data, test configuration only).
++ *
++ * BB10 runs the same protocol as Linux's bam_dmux.c
++ * on the same hardware: the A2 BAM at 0x124C2000, its pipe 4 (memory to the
++ * A2, uplink) and pipe 5 (the A2 to memory, downlink) in system mode, the
++ * 8-byte DMUX header with magic 0x33fc, channels 0-7, 10, 11.  It sets the
++ * applications SMSM vote (SMSM_A2_POWER_CONTROL) once and flips the ack once
++ * and never changes them again (no A2 power collapse), sends OPEN only as
++ * command 4 (OPEN_NO_A2_PC) and never CLOSE.  The phone after the handoff
++ * shows exactly that (applications 0x0800080b, modem 0x0800882b), and the
++ * modem keeps BB10's packet data call on channel 0 (DATA5_CNTL).  This
++ * file does what BB10 does, not what bam_dmux.c does: no SMSM write at all,
++ * no global BAM reset, OPEN as command 4, never CLOSE.
++ * bam_dmux.c itself is not used.
++ *
++ * At the first "ip link set rmnet0 up" (q20_modem=data; at arch_initcall
++ * with q20_modem=dataearly, so that the A2 stops writing into QNX's buffers
++ * sooner), after read-only checks
++ * (the modem's SMSM word has 0x2 and not 0x40 (reset), ours has 0x2, the
++ * BAM's REVISION is one BB10 accepts, BAM_EN set, at least 6 pipes, pipes 4
++ * and 5 set up as BB10 sets them up or already off) and after every buffer
++ * is allocated:
++ *   1. pipes 4 and 5 off (P_EN, their interrupt enables, their bits of the
++ *      EE 0 source mask), so the A2 stops writing into the buffers QNX had
++ *      posted (now Linux memory) and stops reading QNX's uplink queue;
++ *   2. pipe 5 reset and set up as bam_pipe_init() does, with our own 2 KiB
++ *      descriptor FIFO, and 32 receive buffers of 2 KiB posted;
++ *   3. pipe 4 the same, with no descriptor yet;
++ *   4. the BAM interrupt (A2_BAM_IRQ, SPI 209) taken, level high.
++ * Until then the BAM is not touched (buffers are allocated and the BAM
++ * mapped at late_initcall; QNX's pipes stay as BB10 left them, as on every
++ * boot without this option).
++ * Every register write goes through q20_bd_w(), which refuses any offset
++ * not in q20_bd_wr_ok[] (pipes 4 and 5 and the EE 0 source mask; the global
++ * IRQ_CLR for error status).  The BAM is never reset as a whole, no other
++ * pipe is written, SMSM is only read, the modem's SMSM interrupt is not
++ * taken, nothing goes to the RPM.
++ *
++ * From then on downlink frames are read and dropped (counted) unless rmnet0
++ * is up in raw IP mode, so the A2 never stalls, also after "down".  Each
++ * "up" sends OPEN (command 4) for channel 0, as BB10 does when it opens a
++ * stream; "down" only stops the queue (BB10 never sends CLOSE).
++ *
++ * rmnet0 follows msm_rmnet_bam.c: Ethernet mode at first (frames are then
++ * dropped both ways: the modem speaks raw IP), RMNET_IOCTL_SET_LLP_IP for
++ * raw IP (ARPHRD_RAWIP, no ARP), RMNET_IOCTL_SET_QOS_ENABLE for the 6-byte
++ * QMI QoS header (version 1, flags 0, flow ID = skb->mark) in front of each
++ * uplink packet; a downlink packet that starts with one (version 1, then an
++ * IP version nibble after 6 bytes) has it removed.  Carrier is on while the
++ * path is attached and channel 0 is not closed by the modem.
++ *
++ * Fail-safe: before every BAM access the modem's SMSM word must still have
++ * 0x2 and not 0x40; if not, the BAM is never touched again (a powered-down
++ * A2 can stall the bus).  A BAM error, a pipe error, an offset outside the
++ * FIFO or eight bad DMUX headers in a row stop the path: pipes 4 and 5 off,
++ * interrupt off, nothing more until the next boot; the DMA memory is never
++ * freed.  At a panic only the interrupt is disabled; at a restart pipes 4
++ * and 5 are switched off (A2 powered) so the A2 writes no more into Linux
++ * memory.  BB10's next boot resets the chip, and BB10 resets the BAM at its
++ * first A2 power-on.
++ */
++#define pr_fmt(fmt) "q20: a2: " fmt
++
++#include <linux/kernel.h>
++#include <linux/init.h>
++#include <linux/module.h>
++#include <linux/types.h>
++#include <linux/string.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/delay.h>
++#include <linux/timer.h>
++#include <linux/dma-mapping.h>
++#include <linux/netdevice.h>
++#include <linux/etherdevice.h>
++#include <linux/skbuff.h>
++#include <linux/if_arp.h>
++#include <linux/msm_rmnet.h>
++#include <linux/notifier.h>
++#include <linux/reboot.h>
++#include <linux/seq_file.h>
++#include <linux/ratelimit.h>
++#include <asm/mach-types.h>
++#include <mach/msm_smsm.h>
++#include <mach/irqs.h>
++#include <mach/q20_modem.h>
++
++#define Q20_A2_PHYS		0x124C2000		/* bam_dmux.c A2_PHYS_BASE */
++#define Q20_A2_SIZE		0x2000
++#define Q20_A2_IRQ		A2_BAM_IRQ		/* SPI 209 */
++#define Q20_UL			4			/* memory to the A2 (consumer) */
++#define Q20_DL			5			/* the A2 to memory (producer) */
++
++/* BAM registers, legacy layout (drivers/platform/msm/sps/bam.c) */
++#define BAM_CTRL		0xF80
++#define BAM_REVISION		0xF84
++#define BAM_IRQ_STTS		0xF94
++#define BAM_IRQ_CLR		0xF98
++#define BAM_IRQ_EN		0xF9C
++#define BAM_NUM_PIPES		0xFBC
++#define BAM_IRQ_SRCS_EE0	0x1800
++#define BAM_IRQ_SRCS_MSK_EE0	0x1804
++#define P_CTRL(n)		(0x000 + 128 * (n))
++#define P_RST(n)		(0x004 + 128 * (n))
++#define P_IRQ_STTS(n)		(0x010 + 128 * (n))
++#define P_IRQ_CLR(n)		(0x014 + 128 * (n))
++#define P_IRQ_EN(n)		(0x018 + 128 * (n))
++#define P_SW_OFSTS(n)		(0x1000 + 64 * (n))
++#define P_EVNT_REG(n)		(0x1018 + 64 * (n))
++#define P_DESC_FIFO_ADDR(n)	(0x101C + 64 * (n))
++#define P_FIFO_SIZES(n)		(0x1020 + 64 * (n))
++#define P_EVNT_GEN_TRSHLD(n)	(0x1028 + 64 * (n))
++
++#define BAM_EN			0x2
++#define P_EN			0x2
++#define P_DIRECTION		0x8			/* 1: producer */
++#define P_SYS_STRM		0x10
++#define P_SYS_MODE		0x20			/* 1: system memory */
++#define P_IRQ_EOT		0x20
++#define P_IRQ_ERR		0x10
++#define BAM_IRQ_ERRORS		0x6			/* ERROR, HRESP_ERROR */
++
++#define Q20_FIFO		0x800			/* descriptor FIFO bytes, 256 descriptors */
++#define Q20_RXN			32			/* receive buffers posted */
++#define Q20_TXN			32			/* uplink buffers in flight */
++#define Q20_BUF			2048
++#define Q20_DESC_INT		0x8000
++#define Q20_DESC_EOT		0x4000
++
++#define Q20_MUX_MAGIC		0x33fc
++#define Q20_MUX_DATA		0
++#define Q20_MUX_OPEN		1
++#define Q20_MUX_CLOSE		2
++#define Q20_MUX_OPEN_NO_A2_PC	4
++#define Q20_MUX_HDR		8
++#define Q20_QOS_HDR		6
++#define Q20_CH			0			/* rmnet0: DMUX channel 0, DATA5_CNTL */
++
++struct q20_bd_desc {
++	u32 addr;
++	u32 size_flags;		/* size [15:0], flags [31:16] */
++};
++
++/* The only offsets q20_bd_w() writes (item 8h of check-image.py compares this list). */
++static const u16 q20_bd_wr_ok[] = {
++	P_CTRL(Q20_UL), P_RST(Q20_UL), P_IRQ_CLR(Q20_UL), P_IRQ_EN(Q20_UL),
++	P_EVNT_REG(Q20_UL), P_DESC_FIFO_ADDR(Q20_UL), P_FIFO_SIZES(Q20_UL), P_EVNT_GEN_TRSHLD(Q20_UL),
++	P_CTRL(Q20_DL), P_RST(Q20_DL), P_IRQ_CLR(Q20_DL), P_IRQ_EN(Q20_DL),
++	P_EVNT_REG(Q20_DL), P_DESC_FIFO_ADDR(Q20_DL), P_FIFO_SIZES(Q20_DL), P_EVNT_GEN_TRSHLD(Q20_DL),
++	BAM_IRQ_SRCS_MSK_EE0, BAM_IRQ_CLR,
++};
++
++static struct {
++	spinlock_t lock;
++	void __iomem *a2;
++	u32 __iomem *smsm;
++	bool attached;			/* our pipes are set up */
++	bool stopped;			/* no BAM access any more */
++	bool irq_on;
++	bool remote_closed;		/* the modem sent CLOSE for channel 0 */
++	bool open_sent;
++	const char *why;
++	/* as found */
++	u32 rev, ctrl, npipes, ctrl4, ctrl5, msk, fifo4, size4, fifo5, size5, rd4, wr4, rd5, wr5;
++	/* our pipes */
++	struct q20_bd_desc *dl_fifo, *ul_fifo;
++	dma_addr_t dl_fifo_phys, ul_fifo_phys;
++	u8 *rx_pool, *tx_pool;
++	dma_addr_t rx_pool_phys, tx_pool_phys;
++	u32 dl_rd, dl_wr, ul_wr, ul_done;
++	unsigned ul_inflight;
++	unsigned bad_run;
++	u32 mode;			/* RMNET_MODE_* */
++	struct net_device *ndev;
++	struct timer_list watch;
++	unsigned long irqs, rx_frames, rx_data, rx_drop, rx_bad, rx_other_ch, rx_open, rx_close, rx_qos_strip;
++	unsigned long tx_frames, tx_busy, tx_drop, opens_sent, errors;
++} q20bd = {
++	.lock = __SPIN_LOCK_UNLOCKED(q20bd.lock),
++	.mode = RMNET_MODE_LLP_ETH,
++};
++
++/* ---- register access ------------------------------------------------------------ */
++
++static u32 q20_bd_r(u32 off)
++{
++	return readl_relaxed(q20bd.a2 + off);
++}
++
++/* The one BAM writer: only the offsets of q20_bd_wr_ok[]. */
++static noinline void q20_bd_w(u32 off, u32 v)
++{
++	unsigned i;
++
++	for (i = 0; i < ARRAY_SIZE(q20_bd_wr_ok); i++)
++		if (q20_bd_wr_ok[i] == off) {
++			writel_relaxed(v, q20bd.a2 + off);
++			return;
++		}
++	WARN(1, "q20: a2: refused a write of 0x%08x to BAM offset 0x%x\n", v, off);
++}
++
++static u32 q20_bd_sm(int entry)
++{
++	return q20bd.smsm ? __raw_readl(q20bd.smsm + entry) : 0;
++}
++
++/* The A2 is powered and the modem not in reset: BAM access is allowed. */
++static bool q20_bd_a2_ok(void)
++{
++	u32 m = q20_bd_sm(SMSM_MODEM_STATE);
++
++	return (m & SMSM_A2_POWER_CONTROL) && !(m & SMSM_RESET);
++}
++
++/* Pipes 4 and 5 off: no more DMA either way (bam_pipe_exit). */
++static void q20_bd_pipes_off(void)
++{
++	q20_bd_w(P_CTRL(Q20_DL), q20_bd_r(P_CTRL(Q20_DL)) & ~P_EN);
++	q20_bd_w(P_IRQ_EN(Q20_DL), 0);
++	q20_bd_w(P_CTRL(Q20_UL), q20_bd_r(P_CTRL(Q20_UL)) & ~P_EN);
++	q20_bd_w(P_IRQ_EN(Q20_UL), 0);
++	q20_bd_w(BAM_IRQ_SRCS_MSK_EE0, q20_bd_r(BAM_IRQ_SRCS_MSK_EE0) & ~((1 << Q20_UL) | (1 << Q20_DL)));
++	wmb();
++}
++
++/* lock held */
++static void q20_bd_stop(const char *why, bool pipes_off)
++{
++	if (q20bd.stopped)
++		return;
++	q20bd.stopped = true;
++	q20bd.why = why;
++	if (pipes_off && q20bd.a2 && q20_bd_a2_ok())
++		q20_bd_pipes_off();
++	if (q20bd.irq_on)
++		disable_irq_nosync(Q20_A2_IRQ);
++	if (q20bd.ndev) {
++		netif_carrier_off(q20bd.ndev);
++		netif_stop_queue(q20bd.ndev);
++	}
++	pr_err("%s: the packet data path is stopped until the next boot%s\n", why,
++	       pipes_off ? " (pipes 4 and 5 off)" : " (BAM not touched)");
++}
++
++/* lock held: may the BAM be touched now? */
++static bool q20_bd_live(void)
++{
++	if (q20bd.stopped || !q20bd.attached)
++		return false;
++	if (!q20_bd_a2_ok()) {
++		q20_bd_stop("the modem withdrew the A2 power (SMSM 0x2) or is in reset", false);
++		return false;
++	}
++	return true;
++}
++
++/* ---- DMUX ------------------------------------------------------------------------ */
++
++static void q20_bd_hdr(u8 *h, u8 cmd, u8 ch, u16 len)
++{
++	h[0] = Q20_MUX_MAGIC & 0xff;
++	h[1] = Q20_MUX_MAGIC >> 8;
++	h[2] = 0;		/* reserved */
++	h[3] = cmd;
++	h[4] = 0;		/* pad_len: BB10 sends no padding */
++	h[5] = ch;
++	h[6] = len & 0xff;
++	h[7] = len >> 8;
++}
++
++/* lock held: queue one uplink frame of n bytes already in the next slot. */
++static int q20_bd_ul_post(u32 n)
++{
++	struct q20_bd_desc *d = &q20bd.ul_fifo[q20bd.ul_wr / 8];
++	u32 slot = (q20bd.ul_wr / 8) % Q20_TXN;
++
++	d->addr = q20bd.tx_pool_phys + slot * Q20_BUF;
++	d->size_flags = n | ((Q20_DESC_INT | Q20_DESC_EOT) << 16);
++	wmb();
++	q20bd.ul_wr = (q20bd.ul_wr + 8) & (Q20_FIFO - 1);
++	q20_bd_w(P_EVNT_REG(Q20_UL), q20bd.ul_wr);
++	q20bd.ul_inflight++;
++	return 0;
++}
++
++static u8 *q20_bd_ul_slot(void)
++{
++	return q20bd.tx_pool + ((q20bd.ul_wr / 8) % Q20_TXN) * Q20_BUF;
++}
++
++/* lock held: give back the uplink slots the BAM has read. */
++static void q20_bd_ul_reap(void)
++{
++	u32 hw = q20_bd_r(P_SW_OFSTS(Q20_UL)) & 0xffff;
++
++	if (hw >= Q20_FIFO || (hw & 7)) {
++		q20_bd_stop("uplink read offset outside the FIFO", true);
++		return;
++	}
++	while (q20bd.ul_done != hw && q20bd.ul_inflight) {
++		q20bd.ul_done = (q20bd.ul_done + 8) & (Q20_FIFO - 1);
++		q20bd.ul_inflight--;
++	}
++	if (q20bd.ndev && netif_queue_stopped(q20bd.ndev) && q20bd.ul_inflight < Q20_TXN / 2 &&
++	    netif_running(q20bd.ndev))
++		netif_wake_queue(q20bd.ndev);
++}
++
++/* lock held: send OPEN (command 4, as BB10) for channel 0. */
++static void q20_bd_send_open(void)
++{
++	q20_bd_ul_reap();
++	if (q20bd.stopped || q20bd.ul_inflight >= Q20_TXN)
++		return;
++	q20_bd_hdr(q20_bd_ul_slot(), Q20_MUX_OPEN_NO_A2_PC, Q20_CH, 0);
++	q20_bd_ul_post(Q20_MUX_HDR);
++	q20bd.opens_sent++;
++	q20bd.open_sent = true;
++	pr_info("OPEN (command 4) sent for channel %d\n", Q20_CH);
++}
++
++/* lock held: one downlink buffer of n bytes. */
++static void q20_bd_rx_frame(const u8 *b, u32 n)
++{
++	struct net_device *dev = q20bd.ndev;
++	struct sk_buff *skb;
++	u16 magic, len;
++	u8 cmd, pad, ch;
++
++	q20bd.rx_frames++;
++	magic = b[0] | (b[1] << 8);
++	cmd = b[3];
++	pad = b[4];
++	ch = b[5];
++	len = b[6] | (b[7] << 8);
++	if (n < Q20_MUX_HDR || n > Q20_BUF || magic != Q20_MUX_MAGIC || ch > 15 ||
++	    Q20_MUX_HDR + len + pad > n) {
++		q20bd.rx_bad++;
++		pr_err_ratelimited("bad DMUX frame: %u bytes, magic 0x%04x cmd %u ch %u len %u pad %u\n",
++				   n, magic, cmd, ch, len, pad);
++		if (++q20bd.bad_run >= 8)
++			q20_bd_stop("eight bad DMUX frames in a row", true);
++		return;
++	}
++	q20bd.bad_run = 0;
++	switch (cmd) {
++	case Q20_MUX_OPEN:
++	case Q20_MUX_OPEN_NO_A2_PC:
++		q20bd.rx_open++;
++		pr_info("the modem sent OPEN (command %u, reserved 0x%02x) for channel %u\n", cmd, b[2], ch);
++		if (ch == Q20_CH) {
++			q20bd.remote_closed = false;
++			if (dev)
++				netif_carrier_on(dev);
++		}
++		return;
++	case Q20_MUX_CLOSE:
++		q20bd.rx_close++;
++		pr_info("the modem sent CLOSE for channel %u\n", ch);
++		if (ch == Q20_CH) {
++			q20bd.remote_closed = true;
++			if (dev)
++				netif_carrier_off(dev);
++		}
++		return;
++	case Q20_MUX_DATA:
++		break;
++	default:
++		q20bd.rx_bad++;
++		return;
++	}
++	if (ch != Q20_CH) {
++		q20bd.rx_other_ch++;
++		return;
++	}
++	b += Q20_MUX_HDR;
++	if (!dev || !netif_running(dev) || !(q20bd.mode & RMNET_MODE_LLP_IP) || !len) {
++		q20bd.rx_drop++;
++		return;
++	}
++	/* A QoS header in front (version 1, then IPv4 or IPv6): remove it. */
++	if ((q20bd.mode & RMNET_MODE_QOS) && len > Q20_QOS_HDR && b[0] == 1 &&
++	    ((b[Q20_QOS_HDR] >> 4) == 4 || (b[Q20_QOS_HDR] >> 4) == 6) && (b[0] >> 4) != 4 && (b[0] >> 4) != 6) {
++		b += Q20_QOS_HDR;
++		len -= Q20_QOS_HDR;
++		q20bd.rx_qos_strip++;
++	}
++	skb = netdev_alloc_skb(dev, len + NET_IP_ALIGN);
++	if (!skb) {
++		dev->stats.rx_dropped++;
++		q20bd.rx_drop++;
++		return;
++	}
++	skb_reserve(skb, NET_IP_ALIGN);
++	memcpy(skb_put(skb, len), b, len);
++	skb->dev = dev;
++	switch (b[0] >> 4) {
++	case 4:
++		skb->protocol = htons(ETH_P_IP);
++		break;
++	case 6:
++		skb->protocol = htons(ETH_P_IPV6);
++		break;
++	default:
++		dev->stats.rx_errors++;
++		dev_kfree_skb_any(skb);
++		return;
++	}
++	skb_reset_network_header(skb);
++	dev->stats.rx_packets++;
++	dev->stats.rx_bytes += len;
++	q20bd.rx_data++;
++	netif_rx(skb);
++}
++
++/* lock held: every completed downlink descriptor, each buffer posted again. */
++static void q20_bd_dl(void)
++{
++	u32 hw = q20_bd_r(P_SW_OFSTS(Q20_DL)) & 0xffff;
++	bool moved = false;
++
++	if (hw >= Q20_FIFO || (hw & 7)) {
++		q20_bd_stop("downlink read offset outside the FIFO", true);
++		return;
++	}
++	rmb();
++	while (q20bd.dl_rd != hw && !q20bd.stopped) {
++		struct q20_bd_desc *d = &q20bd.dl_fifo[q20bd.dl_rd / 8];
++		u32 slot = (q20bd.dl_rd / 8) % Q20_RXN;
++		struct q20_bd_desc *w = &q20bd.dl_fifo[q20bd.dl_wr / 8];
++
++		q20_bd_rx_frame(q20bd.rx_pool + slot * Q20_BUF, d->size_flags & 0xffff);
++		/* the same buffer, at the next free descriptor (dl_wr is Q20_RXN descriptors ahead) */
++		w->addr = q20bd.rx_pool_phys + slot * Q20_BUF;
++		w->size_flags = Q20_BUF;
++		q20bd.dl_rd = (q20bd.dl_rd + 8) & (Q20_FIFO - 1);
++		q20bd.dl_wr = (q20bd.dl_wr + 8) & (Q20_FIFO - 1);
++		moved = true;
++	}
++	if (moved && !q20bd.stopped) {
++		wmb();
++		q20_bd_w(P_EVNT_REG(Q20_DL), q20bd.dl_wr);
++	}
++}
++
++/* lock held */
++static void q20_bd_service(void)
++{
++	if (!q20_bd_live())
++		return;
++	q20_bd_dl();
++	if (!q20bd.stopped)
++		q20_bd_ul_reap();
++}
++
++static irqreturn_t q20_bd_irq(int irq, void *data)
++{
++	u32 src, st;
++
++	spin_lock(&q20bd.lock);
++	q20bd.irqs++;
++	if (!q20_bd_live()) {
++		disable_irq_nosync(irq);
++		goto out;
++	}
++	src = q20_bd_r(BAM_IRQ_SRCS_EE0);
++	if (src & (1 << Q20_DL)) {
++		st = q20_bd_r(P_IRQ_STTS(Q20_DL));
++		q20_bd_w(P_IRQ_CLR(Q20_DL), st);
++		if (st & P_IRQ_ERR)
++			q20bd.errors++;
++	}
++	if (src & (1 << Q20_UL)) {
++		st = q20_bd_r(P_IRQ_STTS(Q20_UL));
++		q20_bd_w(P_IRQ_CLR(Q20_UL), st);
++		if (st & P_IRQ_ERR)
++			q20bd.errors++;
++	}
++	if (src & 0x80000000) {
++		st = q20_bd_r(BAM_IRQ_STTS);
++		q20_bd_w(BAM_IRQ_CLR, st);
++		pr_err("BAM error status 0x%08x\n", st);
++		if (st & BAM_IRQ_ERRORS) {
++			q20_bd_stop("BAM error", true);
++			goto out;
++		}
++	}
++	if (src & ~(0x80000000 | (1 << Q20_UL) | (1 << Q20_DL))) {
++		pr_err("interrupt sources 0x%08x: pipes that are not ours\n", src);
++		q20_bd_stop("an interrupt from a pipe that is not ours", true);
++		goto out;
++	}
++	if (q20bd.errors > 16) {
++		q20_bd_stop("pipe errors", true);
++		goto out;
++	}
++	q20_bd_service();
++out:
++	spin_unlock(&q20bd.lock);
++	return IRQ_HANDLED;
++}
++
++/* Every 1 s: SMSM still as it was, and anything the interrupt missed. */
++static void q20_bd_watch_fn(unsigned long data)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&q20bd.lock, flags);
++	q20_bd_service();
++	if (!q20bd.stopped)
++		mod_timer(&q20bd.watch, jiffies + HZ);
++	spin_unlock_irqrestore(&q20bd.lock, flags);
++}
++
++/* ---- set-up at arch_initcall --------------------------------------------------------- */
++
++static bool q20_bd_rev_ok(u32 r)
++{
++	r &= 0xff;
++	return (r >= 3 && r <= 5) || (r >= 0x10 && r <= 0x12);	/* BB10's bamcore_check */
++}
++
++/* bam_pipe_init(): system mode, our FIFO; the pipe is off on entry. */
++static void q20_bd_pipe_init(int pipe, bool producer, dma_addr_t fifo)
++{
++	u32 c;
++
++	q20_bd_w(P_RST(pipe), 1);
++	q20_bd_w(P_RST(pipe), 0);
++	q20_bd_w(BAM_IRQ_SRCS_MSK_EE0, q20_bd_r(BAM_IRQ_SRCS_MSK_EE0) | (1 << pipe));
++	q20_bd_w(P_IRQ_EN(pipe), P_IRQ_EOT | P_IRQ_ERR);
++	c = q20_bd_r(P_CTRL(pipe)) & ~(P_EN | P_DIRECTION | P_SYS_STRM);
++	c |= P_SYS_MODE | (producer ? P_DIRECTION : 0);
++	q20_bd_w(P_CTRL(pipe), c);
++	q20_bd_w(P_EVNT_GEN_TRSHLD(pipe), 0x10);
++	q20_bd_w(P_DESC_FIFO_ADDR(pipe), fifo);
++	q20_bd_w(P_FIFO_SIZES(pipe), Q20_FIFO);
++	wmb();
++	q20_bd_w(P_CTRL(pipe), c | P_EN);
++	wmb();
++}
++
++/*
++ * Buffers, the SMSM item and the mapping, without touching the BAM.
++ * A failure leaves the BAM as BB10 left it.
++ */
++static noinline int q20_bd_prepare(void)
++{
++	unsigned size = 0;
++
++	if (q20bd.a2)
++		return 0;
++	q20bd.smsm = (u32 __iomem *)smem_get_entry(SMEM_SMSM_SHARED_STATE, &size);
++	if (!q20bd.smsm || size < 4 * (SMSM_MODEM_STATE + 1)) {
++		q20bd.smsm = NULL;
++		q20bd.why = "no SMSM state item";
++		return -ENODEV;
++	}
++	q20bd.dl_fifo = dma_alloc_coherent(NULL, Q20_FIFO, &q20bd.dl_fifo_phys, GFP_KERNEL);
++	q20bd.ul_fifo = dma_alloc_coherent(NULL, Q20_FIFO, &q20bd.ul_fifo_phys, GFP_KERNEL);
++	q20bd.rx_pool = dma_alloc_coherent(NULL, Q20_RXN * Q20_BUF, &q20bd.rx_pool_phys, GFP_KERNEL);
++	q20bd.tx_pool = dma_alloc_coherent(NULL, Q20_TXN * Q20_BUF, &q20bd.tx_pool_phys, GFP_KERNEL);
++	if (!q20bd.dl_fifo || !q20bd.ul_fifo || !q20bd.rx_pool || !q20bd.tx_pool) {
++		q20bd.why = "no memory for the pipes";
++		return -ENOMEM;		/* what was allocated is kept: harmless */
++	}
++	memset(q20bd.dl_fifo, 0, Q20_FIFO);
++	memset(q20bd.ul_fifo, 0, Q20_FIFO);
++	q20bd.a2 = ioremap_nocache(Q20_A2_PHYS, Q20_A2_SIZE);
++	if (!q20bd.a2) {
++		q20bd.why = "no mapping of the A2 BAM";
++		return -ENOMEM;
++	}
++	pr_info("SMSM: applications 0x%08x, modem 0x%08x; buffers ready, the BAM not touched yet\n",
++		q20_bd_sm(SMSM_APPS_STATE), q20_bd_sm(SMSM_MODEM_STATE));
++	return 0;
++}
++
++/*
++ * The takeover: read-only checks, QNX's pipes off, ours on, the interrupt.
++ * Process context, once (q20_modem=data: the first "up" of rmnet0;
++ * q20_modem=dataearly: arch_initcall).
++ */
++static noinline int q20_bd_attach(void)
++{
++	unsigned long flags;
++	unsigned i;
++	u32 st4, st5;
++	int rc;
++
++	if (q20bd.attached || q20bd.stopped)
++		return q20bd.attached && !q20bd.stopped ? 0 : -ENETDOWN;
++	rc = q20_bd_prepare();
++	if (rc) {
++		pr_err("%s: BAM not touched\n", q20bd.why);
++		return rc;
++	}
++	if (!q20_bd_a2_ok() || !(q20_bd_sm(SMSM_APPS_STATE) & SMSM_A2_POWER_CONTROL)) {
++		pr_err("the A2 is not powered as BB10 leaves it (modem 0x2 set, no 0x40, applications 0x2 set): BAM not touched\n");
++		q20bd.why = "A2 not powered";
++		return -ENETDOWN;
++	}
++	q20bd.rev = q20_bd_r(BAM_REVISION);
++	q20bd.ctrl = q20_bd_r(BAM_CTRL);
++	q20bd.npipes = q20_bd_r(BAM_NUM_PIPES);
++	q20bd.ctrl4 = q20_bd_r(P_CTRL(Q20_UL));
++	q20bd.ctrl5 = q20_bd_r(P_CTRL(Q20_DL));
++	q20bd.msk = q20_bd_r(BAM_IRQ_SRCS_MSK_EE0);
++	q20bd.fifo4 = q20_bd_r(P_DESC_FIFO_ADDR(Q20_UL));
++	q20bd.size4 = q20_bd_r(P_FIFO_SIZES(Q20_UL));
++	q20bd.rd4 = q20_bd_r(P_SW_OFSTS(Q20_UL));
++	q20bd.wr4 = q20_bd_r(P_EVNT_REG(Q20_UL));
++	q20bd.fifo5 = q20_bd_r(P_DESC_FIFO_ADDR(Q20_DL));
++	q20bd.size5 = q20_bd_r(P_FIFO_SIZES(Q20_DL));
++	q20bd.rd5 = q20_bd_r(P_SW_OFSTS(Q20_DL));
++	q20bd.wr5 = q20_bd_r(P_EVNT_REG(Q20_DL));
++	pr_info("A2 BAM as found: REVISION 0x%08x CTRL 0x%08x NUM_PIPES 0x%08x IRQ_EN 0x%08x IRQ_STTS 0x%08x EE0 mask 0x%08x sources 0x%08x\n",
++		q20bd.rev, q20bd.ctrl, q20bd.npipes, q20_bd_r(BAM_IRQ_EN), q20_bd_r(BAM_IRQ_STTS),
++		q20bd.msk, q20_bd_r(BAM_IRQ_SRCS_EE0));
++	pr_info("pipe 4 (uplink) as found: P_CTRL 0x%08x IRQ_EN 0x%08x FIFO 0x%08x sizes 0x%08x read 0x%04x write 0x%04x\n",
++		q20bd.ctrl4, q20_bd_r(P_IRQ_EN(Q20_UL)), q20bd.fifo4, q20bd.size4, q20bd.rd4 & 0xffff, q20bd.wr4 & 0xffff);
++	pr_info("pipe 5 (downlink) as found: P_CTRL 0x%08x IRQ_EN 0x%08x FIFO 0x%08x sizes 0x%08x read 0x%04x write 0x%04x\n",
++		q20bd.ctrl5, q20_bd_r(P_IRQ_EN(Q20_DL)), q20bd.fifo5, q20bd.size5, q20bd.rd5 & 0xffff, q20bd.wr5 & 0xffff);
++	if (!q20_bd_rev_ok(q20bd.rev) || !(q20bd.ctrl & BAM_EN) || (q20bd.npipes & 0xff) < 6 ||
++	    !((q20bd.ctrl5 & 0x3A) == 0x2A || !(q20bd.ctrl5 & P_EN)) ||
++	    !((q20bd.ctrl4 & 0x3A) == 0x22 || !(q20bd.ctrl4 & P_EN))) {
++		pr_err("the BAM or pipes 4/5 are not as BB10 sets them up: BAM not touched\n");
++		q20bd.why = "BAM not as BB10 leaves it";
++		return -ENODEV;
++	}
++	if ((q20bd.size5 & 0xffff) >= 8 && !((q20bd.size5 & 0xffff) & ((q20bd.size5 & 0xffff) - 1)))
++		pr_info("QNX's downlink queue: %u descriptor(s) were outstanding\n",
++			(((q20bd.wr5 & 0xffff) - (q20bd.rd5 & 0xffff)) & ((q20bd.size5 & 0xffff) - 1)) / 8);
++
++	spin_lock_irqsave(&q20bd.lock, flags);
++	/* 1. QNX's pipes off: the A2 stops writing into QNX's buffers */
++	q20_bd_pipes_off();
++	udelay(100);
++	if ((q20_bd_r(P_CTRL(Q20_DL)) & P_EN) || (q20_bd_r(P_CTRL(Q20_UL)) & P_EN)) {
++		q20_bd_stop("pipe 4 or 5 stayed enabled", true);
++		spin_unlock_irqrestore(&q20bd.lock, flags);
++		return -EIO;
++	}
++	/* 2. pipe 5, 32 receive buffers */
++	q20_bd_pipe_init(Q20_DL, true, q20bd.dl_fifo_phys);
++	for (i = 0; i < Q20_RXN; i++) {
++		q20bd.dl_fifo[i].addr = q20bd.rx_pool_phys + i * Q20_BUF;
++		q20bd.dl_fifo[i].size_flags = Q20_BUF;
++	}
++	q20bd.dl_rd = 0;
++	q20bd.dl_wr = Q20_RXN * 8;
++	wmb();
++	q20_bd_w(P_EVNT_REG(Q20_DL), q20bd.dl_wr);
++	/* 3. pipe 4 */
++	q20_bd_pipe_init(Q20_UL, false, q20bd.ul_fifo_phys);
++	q20bd.ul_wr = q20bd.ul_done = 0;
++	/* stale status, before the interrupt is taken */
++	st4 = q20_bd_r(P_IRQ_STTS(Q20_UL));
++	st5 = q20_bd_r(P_IRQ_STTS(Q20_DL));
++	q20_bd_w(P_IRQ_CLR(Q20_UL), st4);
++	q20_bd_w(P_IRQ_CLR(Q20_DL), st5);
++	q20bd.attached = true;
++	pr_info("pipes 4 and 5 taken over: P_CTRL 0x%08x / 0x%08x, FIFOs 0x%08x / 0x%08x, %d receive buffers posted, IRQ_STTS 0x%08x\n",
++		q20_bd_r(P_CTRL(Q20_UL)), q20_bd_r(P_CTRL(Q20_DL)), q20_bd_r(P_DESC_FIFO_ADDR(Q20_UL)),
++		q20_bd_r(P_DESC_FIFO_ADDR(Q20_DL)), Q20_RXN, q20_bd_r(BAM_IRQ_STTS));
++	if ((q20_bd_r(BAM_IRQ_STTS) & BAM_IRQ_ERRORS) || q20_bd_r(P_DESC_FIFO_ADDR(Q20_DL)) != q20bd.dl_fifo_phys ||
++	    q20_bd_r(P_DESC_FIFO_ADDR(Q20_UL)) != q20bd.ul_fifo_phys || !(q20_bd_r(P_CTRL(Q20_DL)) & P_EN)) {
++		q20_bd_stop("read-back after the set-up does not match", true);
++		spin_unlock_irqrestore(&q20bd.lock, flags);
++		return -EIO;
++	}
++	spin_unlock_irqrestore(&q20bd.lock, flags);
++
++	/* 4. the BAM interrupt */
++	rc = request_irq(Q20_A2_IRQ, q20_bd_irq, IRQF_TRIGGER_HIGH, "q20_a2_bam", &q20bd);
++	if (rc)
++		pr_err("interrupt %d: %d; served by the 1 s timer only\n", Q20_A2_IRQ, rc);
++	else
++		q20bd.irq_on = true;
++	setup_timer(&q20bd.watch, q20_bd_watch_fn, 0);
++	mod_timer(&q20bd.watch, jiffies + HZ);
++	return 0;
++}
++
++/* q20_modem=dataearly: the takeover at arch_initcall, so the A2 stops writing into QNX's buffers sooner. */
++static int __init q20_bd_early(void)
++{
++	if (machine_is_bb_classic() && q20_mdm_mode == Q20_MDM_DATA && q20_mdm_early)
++		q20_bd_attach();
++	return 0;
++}
++arch_initcall(q20_bd_early);
++
++/* ---- rmnet0 ---------------------------------------------------------------------------- */
++
++static int q20_bd_open(struct net_device *dev)
++{
++	unsigned long flags;
++
++	if (!q20bd.attached && !q20bd.stopped)
++		q20_bd_attach();	/* the first up: the takeover (RTNL held, process context) */
++	spin_lock_irqsave(&q20bd.lock, flags);
++	if (q20_bd_live()) {
++		q20_bd_send_open();
++		if (!q20bd.remote_closed)
++			netif_carrier_on(dev);
++	} else {
++		netif_carrier_off(dev);
++		pr_err("%s up, but the packet data path is %s\n", dev->name,
++		       q20bd.why ? q20bd.why : "not attached");
++	}
++	spin_unlock_irqrestore(&q20bd.lock, flags);
++	netif_start_queue(dev);
++	return 0;
++}
++
++/* Never CLOSE (BB10 never sends it): only the queue stops. */
++static int q20_bd_stop_dev(struct net_device *dev)
++{
++	netif_stop_queue(dev);
++	return 0;
++}
++
++static netdev_tx_t q20_bd_xmit(struct sk_buff *skb, struct net_device *dev)
++{
++	unsigned qos = (q20bd.mode & RMNET_MODE_QOS) ? Q20_QOS_HDR : 0;
++	unsigned long flags;
++	u8 *b;
++
++	if (!(q20bd.mode & RMNET_MODE_LLP_IP) || skb->len + qos + Q20_MUX_HDR > Q20_BUF) {
++		pr_info_ratelimited("%s: packet dropped: %s\n", dev->name,
++				    (q20bd.mode & RMNET_MODE_LLP_IP) ? "too long" : "Ethernet mode (RMNET_IOCTL_SET_LLP_IP first)");
++		dev->stats.tx_dropped++;
++		q20bd.tx_drop++;
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
++	spin_lock_irqsave(&q20bd.lock, flags);
++	if (!q20_bd_live() || q20bd.remote_closed) {
++		spin_unlock_irqrestore(&q20bd.lock, flags);
++		dev->stats.tx_dropped++;
++		q20bd.tx_drop++;
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
++	q20_bd_ul_reap();
++	if (q20bd.ul_inflight >= Q20_TXN || q20bd.stopped) {
++		netif_stop_queue(dev);
++		q20bd.tx_busy++;
++		spin_unlock_irqrestore(&q20bd.lock, flags);
++		return NETDEV_TX_BUSY;
++	}
++	b = q20_bd_ul_slot();
++	q20_bd_hdr(b, Q20_MUX_DATA, Q20_CH, qos + skb->len);
++	if (qos) {
++		u32 flow = skb->mark;
++
++		b[Q20_MUX_HDR] = 1;		/* version */
++		b[Q20_MUX_HDR + 1] = 0;		/* flags */
++		memcpy(b + Q20_MUX_HDR + 2, &flow, 4);
++	}
++	skb_copy_bits(skb, 0, b + Q20_MUX_HDR + qos, skb->len);
++	q20_bd_ul_post(Q20_MUX_HDR + qos + skb->len);
++	if (q20bd.ul_inflight >= Q20_TXN)
++		netif_stop_queue(dev);
++	q20bd.tx_frames++;
++	dev->stats.tx_packets++;
++	dev->stats.tx_bytes += skb->len;
++	spin_unlock_irqrestore(&q20bd.lock, flags);
++	dev_kfree_skb_any(skb);
++	return NETDEV_TX_OK;
++}
++
++static int q20_bd_change_mtu(struct net_device *dev, int mtu)
++{
++	if (mtu < 68 || mtu > Q20_BUF - Q20_MUX_HDR - Q20_QOS_HDR - ETH_HLEN)
++		return -EINVAL;
++	dev->mtu = mtu;
++	return 0;
++}
++
++static int q20_bd_ioctl(struct net_device *dev, struct ifreq *ifr, int cmd)
++{
++	int mtu = dev->mtu;
++
++	switch (cmd) {
++	case RMNET_IOCTL_SET_LLP_ETHERNET:
++		if (q20bd.mode & RMNET_MODE_LLP_IP) {
++			ether_setup(dev);
++			random_ether_addr(dev->dev_addr);
++			dev->mtu = mtu;
++			q20bd.mode = (q20bd.mode & ~RMNET_MODE_LLP_IP) | RMNET_MODE_LLP_ETH;
++		}
++		break;
++	case RMNET_IOCTL_SET_LLP_IP:
++		if (q20bd.mode & RMNET_MODE_LLP_ETH) {
++			dev->header_ops = NULL;
++			dev->type = ARPHRD_RAWIP;
++			dev->hard_header_len = 0;
++			dev->addr_len = 0;
++			dev->mtu = mtu;
++			dev->flags &= ~(IFF_BROADCAST | IFF_MULTICAST);
++			dev->flags |= IFF_NOARP;
++			q20bd.mode = (q20bd.mode & ~RMNET_MODE_LLP_ETH) | RMNET_MODE_LLP_IP;
++		}
++		break;
++	case RMNET_IOCTL_GET_LLP:
++		ifr->ifr_ifru.ifru_data = (void *)(q20bd.mode & (RMNET_MODE_LLP_ETH | RMNET_MODE_LLP_IP));
++		break;
++	case RMNET_IOCTL_SET_QOS_ENABLE:
++		q20bd.mode |= RMNET_MODE_QOS;
++		break;
++	case RMNET_IOCTL_SET_QOS_DISABLE:
++		q20bd.mode &= ~RMNET_MODE_QOS;
++		break;
++	case RMNET_IOCTL_GET_QOS:
++		ifr->ifr_ifru.ifru_data = (void *)(q20bd.mode & RMNET_MODE_QOS);
++		break;
++	case RMNET_IOCTL_GET_OPMODE:
++		ifr->ifr_ifru.ifru_data = (void *)q20bd.mode;
++		break;
++	case RMNET_IOCTL_OPEN:
++	case RMNET_IOCTL_CLOSE:
++	case RMNET_IOCTL_FLOW_ENABLE:
++	case RMNET_IOCTL_FLOW_DISABLE:
++		break;		/* the channel is opened with the interface; no flow control here */
++	default:
++		return -EINVAL;
++	}
++	pr_info("%s: ioctl 0x%x: mode 0x%x\n", dev->name, cmd, q20bd.mode);
++	return 0;
++}
++
++static const struct net_device_ops q20_bd_ops = {
++	.ndo_open = q20_bd_open,
++	.ndo_stop = q20_bd_stop_dev,
++	.ndo_start_xmit = q20_bd_xmit,
++	.ndo_do_ioctl = q20_bd_ioctl,
++	.ndo_change_mtu = q20_bd_change_mtu,
++};
++
++static void q20_bd_setup(struct net_device *dev)
++{
++	dev->netdev_ops = &q20_bd_ops;
++	ether_setup(dev);		/* Ethernet mode at first, as msm_rmnet_bam.c */
++	dev->mtu = 1500;
++	dev->needed_headroom = Q20_MUX_HDR + Q20_QOS_HDR + 2;
++	random_ether_addr(dev->dev_addr);
++	dev->watchdog_timeo = 10 * HZ;
++}
++
++/* ---- hooks of board-q20-modem.c ----------------------------------------------------------- */
++
++static int q20_bd_reboot_event(struct notifier_block *nb, unsigned long ev, void *p)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&q20bd.lock, flags);
++	if (q20bd.attached && q20bd.a2 && q20_bd_a2_ok())
++		q20_bd_pipes_off();	/* no more DMA into memory the restart may use */
++	q20bd.stopped = true;
++	spin_unlock_irqrestore(&q20bd.lock, flags);
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block q20_bd_reboot_nb = { .notifier_call = q20_bd_reboot_event };
++
++/* late_initcall (board-q20-modem.c, q20_modem=data): rmnet0. */
++void __init q20_bd_init(void)
++{
++	struct net_device *dev;
++	int rc;
++
++	register_reboot_notifier(&q20_bd_reboot_nb);
++	if (!q20bd.a2 && q20_bd_prepare())
++		pr_err("%s: rmnet0 will not attach\n", q20bd.why);
++	dev = alloc_netdev(0, "rmnet0", q20_bd_setup);
++	if (!dev) {
++		pr_err("no rmnet0\n");
++		return;
++	}
++	netif_carrier_off(dev);
++	rc = register_netdev(dev);
++	if (rc) {
++		pr_err("rmnet0: %d\n", rc);
++		free_netdev(dev);
++		return;
++	}
++	q20bd.ndev = dev;
++	pr_info("rmnet0 on DMUX channel %d: %s\n", Q20_CH,
++		q20bd.attached && !q20bd.stopped ? "the path is up; Ethernet mode until RMNET_IOCTL_SET_LLP_IP" :
++		q20bd.why ? q20bd.why : "the BAM is taken over at the first \"up\" (Ethernet mode until RMNET_IOCTL_SET_LLP_IP)");
++}
++
++/* Panic and restart (board-q20-modem.c): no write here; the interrupt off. */
++void q20_bd_quiesce(void)
++{
++	q20bd.stopped = true;
++	if (q20bd.irq_on)
++		disable_irq_nosync(Q20_A2_IRQ);
++}
++
++void q20_bd_proc_show(struct seq_file *m)
++{
++	unsigned long flags;
++
++	if (q20_mdm_mode != Q20_MDM_DATA)
++		return;
++	spin_lock_irqsave(&q20bd.lock, flags);
++	seq_printf(m, "a2: %s%s%s; SMSM applications 0x%08x modem 0x%08x\n",
++		   q20bd.stopped ? "stopped" : q20bd.attached ? "attached" : "not attached",
++		   q20bd.why ? ": " : "", q20bd.why ? q20bd.why : "",
++		   q20_bd_sm(SMSM_APPS_STATE), q20_bd_sm(SMSM_MODEM_STATE));
++	seq_printf(m, "a2 as found: REVISION 0x%08x CTRL 0x%08x pipes 0x%x; P_CTRL 4 0x%08x 5 0x%08x; FIFO 4 0x%08x/0x%x r%u w%u, 5 0x%08x/0x%x r%u w%u; mask 0x%08x\n",
++		   q20bd.rev, q20bd.ctrl, q20bd.npipes, q20bd.ctrl4, q20bd.ctrl5, q20bd.fifo4, q20bd.size4,
++		   q20bd.rd4 & 0xffff, q20bd.wr4 & 0xffff, q20bd.fifo5, q20bd.size5, q20bd.rd5 & 0xffff,
++		   q20bd.wr5 & 0xffff, q20bd.msk);
++	if (q20bd.attached && !q20bd.stopped && q20_bd_a2_ok())
++		seq_printf(m, "a2 now: pipe 4 read 0x%04x write 0x%04x in flight %u; pipe 5 read 0x%04x write 0x%04x; IRQ_STTS 0x%08x\n",
++			   q20_bd_r(P_SW_OFSTS(Q20_UL)) & 0xffff, q20bd.ul_wr, q20bd.ul_inflight,
++			   q20_bd_r(P_SW_OFSTS(Q20_DL)) & 0xffff, q20bd.dl_wr, q20_bd_r(BAM_IRQ_STTS));
++	seq_printf(m, "dmux: rmnet0 mode 0x%x (%s%s), channel 0 %s, OPEN sent %lu; interrupts %lu; rx frames %lu data %lu dropped %lu bad %lu other channels %lu open %lu close %lu qos stripped %lu; tx %lu busy %lu dropped %lu; pipe errors %lu\n",
++		   q20bd.mode, (q20bd.mode & RMNET_MODE_LLP_IP) ? "raw IP" : "Ethernet",
++		   (q20bd.mode & RMNET_MODE_QOS) ? ", QoS header" : "",
++		   q20bd.remote_closed ? "closed by the modem" : "open", q20bd.opens_sent, q20bd.irqs,
++		   q20bd.rx_frames, q20bd.rx_data, q20bd.rx_drop, q20bd.rx_bad, q20bd.rx_other_ch,
++		   q20bd.rx_open, q20bd.rx_close, q20bd.rx_qos_strip, q20bd.tx_frames, q20bd.tx_busy,
++		   q20bd.tx_drop, q20bd.errors);
++	spin_unlock_irqrestore(&q20bd.lock, flags);
++}
+diff --git a/arch/arm/mach-msm/board-q20-modem.c b/arch/arm/mach-msm/board-q20-modem.c
+index 6a16117..1df1575 100644
+--- a/arch/arm/mach-msm/board-q20-modem.c
++++ b/arch/arm/mach-msm/board-q20-modem.c
+@@ -23,7 +23,9 @@
+  *                      devices and /proc/q20_modem.  Nothing is written
+  *                      and no interrupt is taken until a device is opened.
+  * q20_modem=data       the same, and the packet data path of
+- *                      board-q20-bamdmux.c (rmnet devices over A2 BAM-DMUX).
++ *                      board-q20-bamdmux.c (rmnet0 over A2 BAM-DMUX; the BAM is
++ *                      taken over at the first "up" of rmnet0).
++ * q20_modem=dataearly  data, with the BAM taken over at arch_initcall.
+  *
+  * The first open of a device adopts its channel:
+  *   read   SMEM item 13 (channel table), item 14 + cid (the two half-channel
+@@ -116,6 +118,7 @@
+ #define Q20_MDM_POLLOUT		256
+ 
+ int q20_mdm_mode;		/* Q20_MDM_OFF, _CNTL, _DATA */
++bool q20_mdm_early;		/* q20_modem=dataearly: the A2 BAM taken over at arch_initcall */
+ 
+ static int __init q20_mdm_setup(char *p)
+ {
+@@ -125,8 +128,11 @@ static int __init q20_mdm_setup(char *p)
+ 		q20_mdm_mode = Q20_MDM_CNTL;
+ 	else if (p && !strcmp(p, "data"))
+ 		q20_mdm_mode = Q20_MDM_DATA;
+-	else
+-		pr_warn("q20_modem=%s ignored: off, cntl or data\n", p ? p : "");
++	else if (p && !strcmp(p, "dataearly")) {
++		q20_mdm_mode = Q20_MDM_DATA;
++		q20_mdm_early = true;
++	} else
++		pr_warn("q20_modem=%s ignored: off, cntl, data or dataearly\n", p ? p : "");
+ 	return 0;
+ }
+ early_param("q20_modem", q20_mdm_setup);
+@@ -804,7 +810,8 @@ static int q20_mdm_proc_show(struct seq_file *m, void *v)
+ 	int i;
+ 
+ 	seq_printf(m, "q20_modem=%s; interrupt %s, %lu taken; %s\n",
+-		   q20_mdm_mode == Q20_MDM_DATA ? "data" : q20_mdm_mode == Q20_MDM_CNTL ? "cntl" : "off",
++		   q20_mdm_mode == Q20_MDM_DATA ? (q20_mdm_early ? "dataearly" : "data") :
++		   q20_mdm_mode == Q20_MDM_CNTL ? "cntl" : "off",
+ 		   q20mdm.irq_on ? "requested" : "not requested", q20mdm.irqs,
+ 		   q20mdm.stopped ? "stopped (panic or restart)" : "running");
+ 	if (q20mdm.smsm && q20mdm.smsm_n > SMSM_MODEM_STATE)
+diff --git a/arch/arm/mach-msm/include/mach/q20_modem.h b/arch/arm/mach-msm/include/mach/q20_modem.h
+index 3d206e4..9b85568 100644
+--- a/arch/arm/mach-msm/include/mach/q20_modem.h
++++ b/arch/arm/mach-msm/include/mach/q20_modem.h
+@@ -9,14 +9,15 @@
+ 
+ #define Q20_MDM_OFF	0	/* q20_modem=off (default) */
+ #define Q20_MDM_CNTL	1	/* q20_modem=cntl: /dev/smdcntl0-9 */
+-#define Q20_MDM_DATA	2	/* q20_modem=data: and the packet data path */
++#define Q20_MDM_DATA	2	/* q20_modem=data or dataearly: and the packet data path */
+ 
+ extern int q20_mdm_mode;
++extern bool q20_mdm_early;	/* q20_modem=dataearly */
+ 
+ struct seq_file;
+-/* The packet data path (A2 BAM-DMUX and rmnet) is not built yet. */
+-static inline void q20_bd_init(void) { }
+-static inline void q20_bd_quiesce(void) { }
+-static inline void q20_bd_proc_show(struct seq_file *m) { }
++/* board-q20-bamdmux.c: the packet data path (A2 BAM-DMUX, rmnet0). */
++void q20_bd_init(void);				/* late_initcall, q20_modem=data */
++void q20_bd_quiesce(void);			/* panic and restart: no write */
++void q20_bd_proc_show(struct seq_file *m);	/* /proc/q20_modem */
+ 
+ #endif

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SPDX-License-Identifier: Apache-2.0
+  Copyright The bb2droid Authors
+
+  BlackBerry Classic (Q20): framework resource overlay of telephony in the dev flavour only (device.mk puts this
+  folder first, ahead of overlay/, with Q20_WITH_TELEPHONY=true and BB2DROID_FLAVOUR dev; the standard flavour
+  has no telephony).
+  overlay/ keeps both values false for everything else.
+-->
+<resources>
+
+    <!-- Calls. The dev flavour switches the RIL's call control on (ril-dev.prop: ro.vendor.q20.ril.voice=on) and,
+         with a kernel booted with q20_audio_voice=on, the audio HAL's voice path (audio/voice.prop). Without this
+         value telephony registers no call-capable phone account: Telecom places no call through the SIM and
+         incoming calls get no in-call screen. Emergency numbers stay refused by the RIL. -->
+    <bool name="config_voice_capable">true</bool>
+
+    <!-- SMS. The dev flavour switches the RIL's SMS subset on (ril-dev.prop: ro.vendor.q20.ril.sms=on), and the two
+         must go together: with config_sms_capable false, telephony acknowledges every received message as handled
+         and drops it, and the RIL then acknowledges it to the network. -->
+    <bool name="config_sms_capable">true</bool>
+
+</resources>

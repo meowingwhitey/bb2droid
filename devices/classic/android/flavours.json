@@ -11,7 +11,8 @@
       "fixed_switches": {
         "Q20_AUDIO_HAL": "stub",
         "Q20_CAMERA_HAL": "none",
-        "Q20_FIRMWARE_IN_IMAGE": "false"
+        "Q20_FIRMWARE_IN_IMAGE": "false",
+        "Q20_WITH_TELEPHONY": "false"
       },
       "image_properties": {
         "ro.vendor.q20.flavour": "standard"
@@ -43,13 +44,15 @@
         {"option": "CONFIG_Q20_TMPFS_USER_XATTR", "want": "off", "why": "unbounded kernel memory, only for keeping /data in RAM on test boots"},
         {"option": "CONFIG_SECURITY_DMESG_RESTRICT", "want": "y", "why": "the kernel log readable without privileges"},
         {"option": "CONFIG_Q20_AUDIO_PROBE", "want": "off", "why": "codec probe over SLIMbus, a test aid"},
+        {"option": "CONFIG_SND_SOC_VOICE", "want": "off", "why": "voice of circuit-switched calls through the audio DSP, a test aid (q20_audio_voice=on)"},
         {"option": "CONFIG_EXTRA_FIRMWARE", "want": "a225_pm4.fw a225_pfp.fw", "why": "the GPU microcode built in is the two files of linux-firmware, which may be passed on with LICENSE.qcom; a225p5_pm4.fw has no such licence and comes from the phone's own BB10"}
       ],
       "forbidden_command_line": [
         {"pattern": "androidboot\\.q20\\.usb=.*", "why": "a root shell on the USB port without authentication"},
         {"pattern": "androidboot\\.q20\\.logkmsg=1", "why": "logcat copied into the kernel log, which BB10 can read after a reset"},
         {"pattern": "q20_(touch|tpad)=.*debug.*", "why": "touch and trackpad positions written to the kernel log"},
-        {"pattern": "q20_wdt_max=0", "why": "no watchdog deadline: a hung Android never returns to BB10 by itself"}
+        {"pattern": "q20_wdt_max=0", "why": "no watchdog deadline: a hung Android never returns to BB10 by itself"},
+        {"pattern": "q20_audio_voice=.*", "why": "opens the audio DSP's voice services (MVM, CVS, CVP) to the kernel: a test aid of the dev flavour"}
       ]
     },
     "dev": {

@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  SPDX-License-Identifier: Apache-2.0
+  Copyright The bb2droid Authors
+
+  BlackBerry Classic (Q20): the "primary" module of the audio policy for the CAF audio HAL
+  (audio.primary.msm8960, Q20_AUDIO_HAL=caf) with the voice gate: images that set
+  ro.vendor.q20.audio.voice=true (audio/voice.prop, the dev flavour) get this file instead of
+  primary_audio_policy_configuration.xml; device.mk ("Audio") picks it under the same condition as
+  BoardConfig.mk's voice.prop. It is that file plus the earpiece, nothing else. Installed as
+  /vendor/etc/primary_audio_policy_configuration.xml, which the top-level
+  /vendor/etc/audio_policy_configuration.xml includes; that file is the same for both HALs
+  (audio section of device.mk) and adds the remote submix module and, with Bluetooth, the
+  Bluetooth module.
+
+  - Earpiece, speaker and the built-in (handset) microphone. No headset, Bluetooth SCO or
+    telephony device. Apps in communication mode play to the earpiece unless they choose the
+    speaker. Calls: with halVersion 2.0 the policy sets the primary output's device (earpiece or
+    speaker) in call mode; the HAL then starts the voice of the call itself
+    (when ro.vendor.q20.audio.voice is true), with the handset microphone as its input, so no
+    telephony device or audio patch is needed.
+  - One output, the primary one: 16-bit stereo at 48 kHz only. The HAL opens PCM device 0
+    (front end MultiMedia1) with two periods of 1920 frames; AudioFlinger resamples everything
+    else to 48 kHz (44.1 kHz does not play on this card). No fast, deep-buffer, offload or
+    direct output: the card has no second front end, and a deep-buffer output would use the
+    same PCM device as the primary one.
+  - One input: 16-bit mono at 48 kHz only, the setting that recorded on the phone. The HAL
+    opens the capture side of PCM device 0 with two periods of 960 frames (20 ms, 1920 bytes,
+    inside the kernel's capture limits) and reads one period at a time; AudioFlinger resamples
+    and up-mixes for apps that ask for other rates or for stereo. No flags: a request for a
+    fast or raw input falls back to this one (the HAL's low-latency capture use case has no PCM
+    device). The HAL keeps one capture stream at a time.
+  - halVersion 2.0: the HAL implements audio device API 2.0, so AudioFlinger selects the
+    device with a "routing" parameter on the stream.
+-->
+<module name="primary" halVersion="2.0">
+    <attachedDevices>
+        <item>Earpiece</item>
+        <item>Speaker</item>
+        <item>Built-In Mic</item>
+    </attachedDevices>
+    <defaultOutputDevice>Speaker</defaultOutputDevice>
+    <mixPorts>
+        <mixPort name="primary output" role="source" flags="AUDIO_OUTPUT_FLAG_PRIMARY">
+            <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
+                     samplingRates="48000" channelMasks="AUDIO_CHANNEL_OUT_STEREO"/>
+        </mixPort>
+        <mixPort name="primary input" role="sink">
+            <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
+                     samplingRates="48000" channelMasks="AUDIO_CHANNEL_IN_MONO"/>
+        </mixPort>
+    </mixPorts>
+    <devicePorts>
+        <devicePort tagName="Earpiece" type="AUDIO_DEVICE_OUT_EARPIECE" role="sink">
+        </devicePort>
+        <devicePort tagName="Speaker" type="AUDIO_DEVICE_OUT_SPEAKER" role="sink">
+        </devicePort>
+        <devicePort tagName="Built-In Mic" type="AUDIO_DEVICE_IN_BUILTIN_MIC" role="source">
+        </devicePort>
+    </devicePorts>
+    <routes>
+        <route type="mix" sink="Earpiece" sources="primary output"/>
+        <route type="mix" sink="Speaker" sources="primary output"/>
+        <route type="mix" sink="primary input" sources="Built-In Mic"/>
+    </routes>
+</module>

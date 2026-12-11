@@ -293,10 +293,17 @@ USE_XML_AUDIO_POLICY_CONF := 1
 #   playback) are not set either.
 # - The HAL links no proprietary library. It loads libacdbloader.so and, for an external modem,
 #   libcsd-client.so with dlopen; neither is shipped, and it starts without them.
-# - Voice calls: the base HAL has no switch for them. This one comes from the patch
-#   hardware_qcom-caf_msm8960_audio-q20-voice-call-switch.patch of android/patches/series.txt:
-#   no voice call is started, the CSD client is never loaded, no voice mixer control is written.
-AUDIO_FEATURE_DISABLED_VOICE_CALL := true
+# - Voice calls: the base HAL has no switch for them. Two patches of android/patches/series.txt
+#   add one: AUDIO_FEATURE_DISABLED_VOICE_CALL (...-voice-call-switch.patch) would build them out
+#   entirely and is not set; at run time (...-voice-call-property.patch) no voice call is
+#   started, the CSD client is not loaded and no voice mixer control is written unless
+#   ro.vendor.q20.audio.voice is true. audio/voice.prop sets it, for the dev flavour only: its
+#   boot configuration has q20_audio_voice=on, which gives the card its CS-Voice front end
+#   (PCM device 3, kernel patches 0125-0128). device.mk ("Audio") installs the policy with the
+#   earpiece under the same condition; keep the two the same.
+ifeq ($(or $(BB2DROID_FLAVOUR),dev),dev)
+TARGET_VENDOR_PROP += $(DEVICE_PATH)/audio/voice.prop
+endif
 
 # ---------------------------------------------------------------------------
 # Wi-Fi: BCM4334, bcmdhd (SDIO, SDCC4). Settings follow [klte] (BCM4354 bcmdhd) and [d2] (BCM4334 bcmdhd, cm-14.1)
@@ -358,6 +365,11 @@ BOARD_VENDOR_SEPOLICY_DIRS += $(DEVICE_PATH)/sepolicy/vendor
 # The torch node's type and the camera HAL's access to it, only with the torch-only camera HAL.
 ifeq ($(Q20_CAMERA_HAL),camera)
 BOARD_VENDOR_SEPOLICY_DIRS += $(DEVICE_PATH)/camera/sepolicy
+endif
+# Telephony (modem/ril/): the radio HAL manifest entry, the rild properties, the /dev/smdcntlN label.
+# Q20_WITH_TELEPHONY must come from the environment so that this file and lineage_classic.mk agree.
+ifeq ($(Q20_WITH_TELEPHONY),true)
+include $(DEVICE_PATH)/modem/ril/BoardConfigRil.mk
 endif
 # The phone boots permissive for now (androidboot.selinux=permissive, honoured only by userdebug
 # builds). Turning the neverallow checks off is the same as [flo]. Both are security weakenings, to

@@ -31,3 +31,6 @@ android/patches/kernel_sony_msm8x60-413b7c456f89-kbuild-create-build-dir.patch e
 # Contact addresses inside third-party licence texts and notices.
 LICENSES/NOTICE.qcom email 21
 THIRD-PARTY-NOTICES.md email 4
+# AOSP's RIL headers (copied unchanged, THIRD-PARTY-NOTICES.md A8): two example mail addresses of a
+# CDMA SMS comment (TIA/EIA-637A), not a person's.
+devices/classic/android/device/modem/ril/hosttest/include/telephony/ril_cdma_sms.h email 2

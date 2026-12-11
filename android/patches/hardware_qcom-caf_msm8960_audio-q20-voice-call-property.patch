@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] hal: msm8960: voice calls only with
+ ro.vendor.q20.audio.voice=true
+
+A runtime switch for the HAL's voice-call code, on top of the build
+switch AUDIO_FEATURE_DISABLED_VOICE_CALL (which still leaves voice out
+entirely when it is set):
+
+- unless the vendor property ro.vendor.q20.audio.voice is "true",
+  voice_start_call() refuses with -ENOSYS before it selects a device or
+  opens a PCM, open_csd_client() returns NULL without loading
+  libcsd-client, and platform_set_voice_volume(),
+  platform_set_mic_mute(), platform_set_device_mute() and
+  platform_set_slowtalk() return -ENOSYS without writing the voice mixer
+  controls. Without the property nothing of the voice code runs;
+- pcm_config_voice_call asks for 1024-frame periods instead of 160. The
+  voice PCM of the msm8960 kernel (msm-pcm-voice.c) is hostless, but its
+  hardware limits still apply to hw_params: periods of 2048 to 4096
+  bytes. 160 frames of 8 kHz mono are 320 bytes and are refused, so
+  pcm_open() of the voice-call use case failed with every such kernel;
+  1024 frames are 2048 bytes. No data goes through the PCM either way.
+
+The property name is VOICE_CALL_PROPERTY in voice.h. Media playback,
+recording and the device selection for media are not affected.
+---
+ hal/msm8960/platform.c | 13 +++++++++++++
+ hal/voice.c            | 14 +++++++++++++-
+ hal/voice.h            |  7 +++++++
+ 3 files changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/hal/msm8960/platform.c b/hal/msm8960/platform.c
+index a79d12f..3d67a6d 100644
+--- a/hal/msm8960/platform.c
++++ b/hal/msm8960/platform.c
+@@ -574,6 +574,11 @@ static struct csd_data *open_csd_client()
+     ALOGI("%s: built without voice calls, %s not loaded", __func__, LIB_CSD_CLIENT);
+     return NULL;
+ #endif
++    if (!property_get_bool(VOICE_CALL_PROPERTY, false)) {
++        ALOGI("%s: voice calls are off (%s is not true), %s not loaded", __func__,
++              VOICE_CALL_PROPERTY, LIB_CSD_CLIENT);
++        return NULL;
++    }
+     struct csd_data *csd = calloc(1, sizeof(struct csd_data));
+ 
+     if (!csd) {
+@@ -1276,6 +1281,8 @@ int platform_set_voice_volume(void *platform, int volume)
+ #ifdef VOICE_CALL_DISABLED
+     return -ENOSYS;
+ #endif
++    if (!property_get_bool(VOICE_CALL_PROPERTY, false))
++        return -ENOSYS;
+     // Voice volume levels are mapped to adsp volume levels as follows.
+     // 100 -> 5, 80 -> 4, 60 -> 3, 40 -> 2, 20 -> 1  0 -> 0
+     // But this values don't changed in kernel. So, below change is need.
+@@ -1321,6 +1328,8 @@ int platform_set_mic_mute(void *platform, bool state)
+ #ifdef VOICE_CALL_DISABLED
+     return -ENOSYS;
+ #endif
++    if (!property_get_bool(VOICE_CALL_PROPERTY, false))
++        return -ENOSYS;
+     set_values[0] = state;
+     ctl = mixer_get_ctl_by_name(adev->mixer, mixer_ctl_name);
+     if (!ctl) {
+@@ -1361,6 +1370,8 @@ int platform_set_device_mute(void *platform, bool state, char *dir)
+ #ifdef VOICE_CALL_DISABLED
+     return -ENOSYS;
+ #endif
++    if (!property_get_bool(VOICE_CALL_PROPERTY, false))
++        return -ENOSYS;
+     if(dir == NULL) {
+         ALOGE("%s: Invalid direction:%s", __func__, dir);
+         return -EINVAL;
+@@ -2078,6 +2089,8 @@ static int platform_set_slowtalk(struct platform_data *my_data, bool state)
+ #ifdef VOICE_CALL_DISABLED
+     return -ENOSYS;
+ #endif
++    if (!property_get_bool(VOICE_CALL_PROPERTY, false))
++        return -ENOSYS;
+     set_values[0] = state;
+     ctl = mixer_get_ctl_by_name(adev->mixer, mixer_ctl_name);
+     if (!ctl) {
+diff --git a/hal/voice.c b/hal/voice.c
+index 52921ea..8013db7 100644
+--- a/hal/voice.c
++++ b/hal/voice.c
+@@ -25,6 +25,7 @@
+ #include <math.h>
+ #include <log/log.h>
+ #include <cutils/str_parms.h>
++#include <cutils/properties.h>
+ #include <stdlib.h>
+ 
+ #include "audio_hw.h"
+@@ -34,10 +35,16 @@
+ #include "platform_api.h"
+ #include "audio_extn.h"
+ 
++/*
++ * The voice PCM of the msm8960 kernel (msm-pcm-voice.c) is hostless: no data
++ * goes through it, but its hardware limits still apply to hw_params, and
++ * they allow periods of 2048 to 4096 bytes only. 160 frames (320 bytes) are
++ * refused; 1024 frames at 8 kHz mono are 2048 bytes.
++ */
+ struct pcm_config pcm_config_voice_call = {
+     .channels = 1,
+     .rate = 8000,
+-    .period_size = 160,
++    .period_size = 1024,
+     .period_count = 2,
+     .format = PCM_FORMAT_S16_LE,
+ };
+@@ -412,6 +419,11 @@ int voice_start_call(struct audio_device *adev)
+     ALOGW("%s: built without voice calls, not started", __func__);
+     return -ENOSYS;
+ #endif
++    if (!property_get_bool(VOICE_CALL_PROPERTY, false)) {
++        ALOGW("%s: voice calls are off (%s is not true), not started", __func__,
++              VOICE_CALL_PROPERTY);
++        return -ENOSYS;
++    }
+     ret = voice_extn_start_call(adev);
+     if (ret == -ENOSYS) {
+         ret = voice_start_usecase(adev, USECASE_VOICE_CALL);
+diff --git a/hal/voice.h b/hal/voice.h
+index bb2098c..14d06e8 100644
+--- a/hal/voice.h
++++ b/hal/voice.h
+@@ -35,6 +35,13 @@
+ 
+ #define VOICE_VSID  0x10C01000
+ 
++/*
++ * Voice calls at run time: unless this vendor property is "true",
++ * voice_start_call() refuses, the CSD client is not loaded and the voice
++ * mixer controls (volume, mute, slow talk) are not written.
++ */
++#define VOICE_CALL_PROPERTY "ro.vendor.q20.audio.voice"
++
+ #define AUDIO_PARAMETER_KEY_INCALLMUSIC "incall_music_enabled"
+ #define AUDIO_PARAMETER_VALUE_TRUE "true"
+ 

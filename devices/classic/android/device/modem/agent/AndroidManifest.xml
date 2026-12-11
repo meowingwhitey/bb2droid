@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Copyright The bb2droid Authors -->
+<!-- NETWORK_FACTORY lets the app register a NetworkAgent; it is a signature permission, granted because
+     the package is signed with the platform key of the image. The app is persistent (a system app in the
+     image): its process starts at boot and stays, so it needs no foreground service and no timer; it only
+     watches /data/local/modem (device storage, readable before the first unlock, hence directBootAware).
+     CheckReceiver ("look again") is sent by modem-data.sh as root; the permission keeps ordinary apps
+     from sending it. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.q20.modemdata">
+
+    <uses-permission android:name="android.permission.NETWORK_FACTORY" />
+
+    <application
+        android:name=".ModemDataApp"
+        android:label="Q20 mobile data"
+        android:persistent="true"
+        android:allowBackup="false"
+        android:directBootAware="true">
+
+        <receiver
+            android:name=".CheckReceiver"
+            android:exported="true"
+            android:directBootAware="true"
+            android:permission="android.permission.NETWORK_FACTORY">
+            <intent-filter>
+                <action android:name="org.q20.modemdata.CHECK" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

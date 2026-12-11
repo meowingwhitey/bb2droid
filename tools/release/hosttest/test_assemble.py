@@ -123,8 +123,10 @@ def kernel(folder, devmem=True, state=None, sha256=None, defconfig='q20_android_
         # the speaker card of the test configuration (q20_audio= and q20_audio_amp= of development.json)
         'CONFIG_Q20_AUDIO_PROBE=y' if devmem else '# CONFIG_Q20_AUDIO_PROBE is not set',
         'CONFIG_Q20_AUDIO_PLAY=y' if devmem else '# CONFIG_Q20_AUDIO_PLAY is not set',
+        # the voice front end of the test configuration (q20_audio_voice=on of development.json)
+        'CONFIG_SND_SOC_VOICE=y' if devmem else '# CONFIG_SND_SOC_VOICE is not set',
         # the other test aids development.json switches on (q20_idle=, q20_torch=, q20_cam=v4l2, q20_cpufreq=,
-        # q20_screenoff=, q20_charge=, q20_standby=)
+        # q20_screenoff=, q20_charge=, q20_standby=, q20_modem=)
         'CONFIG_Q20_IDLE=y' if devmem else '# CONFIG_Q20_IDLE is not set',
         'CONFIG_Q20_TORCH=y' if devmem else '# CONFIG_Q20_TORCH is not set',
         'CONFIG_Q20_CAMERA_PROBE=y' if devmem else '# CONFIG_Q20_CAMERA_PROBE is not set',
@@ -133,6 +135,7 @@ def kernel(folder, devmem=True, state=None, sha256=None, defconfig='q20_android_
         'CONFIG_Q20_SCREENOFF=y' if devmem else '# CONFIG_Q20_SCREENOFF is not set',
         'CONFIG_Q20_CHARGE=y' if devmem else '# CONFIG_Q20_CHARGE is not set',
         'CONFIG_Q20_STANDBY=y' if devmem else '# CONFIG_Q20_STANDBY is not set',
+        'CONFIG_Q20_MODEM=y' if devmem else '# CONFIG_Q20_MODEM is not set',
         'CONFIG_INITRAMFS_SOURCE="%s"' % ('/src/initramfs.list' if devmem else ''),
         # the GPU microcode both Android configurations build in
         'CONFIG_EXTRA_FIRMWARE="%s"' % firmware, '']).encode())
@@ -264,10 +267,14 @@ def setUpModule():
     image(os.path.join(inputs, 'vendor-audio.img'), 'vendor-audio', audio_hal=True)
     image(os.path.join(inputs, 'vendor-std-audio.img'), 'vendor-std-audio', audio_hal=True,
           properties=['ro.vendor.q20.flavour=standard'])
+    # q20_audio_voice=on goes with q20_audio=play (make-atags.py refuses it otherwise), so the variants without
+    # the speaker card leave it out too.
     dev_boot_config(os.path.join(inputs, 'dev-no-audio.json'),
-                    lambda words: [w for w in words if not w.startswith('q20_audio=') and not w.startswith('q20_audio_amp=')])
+                    lambda words: [w for w in words if not w.startswith('q20_audio=') and not w.startswith('q20_audio_amp=')
+                                   and not w.startswith('q20_audio_voice=')])
     dev_boot_config(os.path.join(inputs, 'dev-audio-dsp-last.json'),
-                    lambda words: [w for w in words if w != 'ignore_loglevel'] + ['q20_audio=dsp'])
+                    lambda words: [w for w in words if w != 'ignore_loglevel' and not w.startswith('q20_audio_voice=')]
+                    + ['q20_audio=dsp'])
     dev_boot_config(os.path.join(inputs, 'dev-no-audio-amp.json'),
                     lambda words: [w for w in words if not w.startswith('q20_audio_amp=')])
     dev_boot_config(os.path.join(inputs, 'dev-audio-plain.json'),

@@ -18,10 +18,17 @@
   microphone bias (MIC BIAS2 External, BB10's 2.0 V) through DAPM only while a capture stream
   runs through that path, so no control here touches it either.
 
+  Earpiece: the codec's own EAR output, RX1 -> RX1 mixer -> DAC1 -> EAR PA (no amplifier, no
+  GPIO), from the same SLIMbus port RX1 as the speaker. Used in calls on the phone.
+  Voice of circuit-switched calls (kernel patches 0125-0128, q20_audio_voice=on, and the HAL
+  property ro.vendor.q20.audio.voice=true): the use-case path "voice-call" connects the audio
+  DSP's voice processing to SLIMBUS_0_RX and SLIMBUS_0_TX; the device paths are the same as for
+  media. The HAL writes the voice volume and mute controls itself, not through this file.
+
   The top-level values are applied once when the HAL starts and are what every path returns to
-  when it is reset: nothing selected, every codec gain at its lowest. Only the controls below
-  are written; the rest of the card (voice, Bluetooth, FM, HDMI, the other DSP ports) is never
-  touched by this file.
+  when it is reset: nothing selected, every codec gain at its lowest (EAR PA Gain at POS_2_DB,
+  the lower of its two values). Only the controls below are written; the rest of the card
+  (Bluetooth, FM, HDMI, the other DSP ports) is never touched by this file.
 
   Paths the HAL uses (hal/audio_hw.c, hal/msm8960/platform.c):
     "speaker"               the sound device of every output; applied first
@@ -30,11 +37,16 @@
     "handset-mic"           the sound device of every input; applied first
     "audio-record"          the use case of the primary input; connects SLIMBUS_0_TX to
                             MultiMedia1 capture
-  No other path exists: the HAL plays to the speaker and records from the handset microphone
-  only (audio_platform_info.xml maps the other codec devices the HAL may pick onto these two).
-  Headset, earpiece, the second microphone and two-channel capture come later. There is no path
-  from a microphone to an output: nothing here connects a TX source to an RX mixer, an IIR
-  filter, ANC or a DSP loopback.
+    "handset"               the earpiece, for media in communication mode and for voice calls
+                            (audio_platform_info.xml maps the HAL's in-call earpiece device here);
+                            the policy offers the earpiece only with the voice gate
+    "voice-call"            the use case of a voice call; connects the DSP's voice processing
+                            to SLIMBUS_0_RX (downlink) and SLIMBUS_0_TX (uplink)
+  No other path exists (audio_platform_info.xml maps the other codec devices the HAL may pick
+  onto these). Headset, the second microphone and two-channel capture come later. There is no
+  path from a microphone to an output: nothing here connects a TX source to an RX mixer, an IIR
+  filter, ANC or a DSP loopback (the voice processing in the DSP keeps uplink and downlink
+  apart).
 
   Speaker gains (fixed; Android's volume is applied in software before the HAL):
     RX5 Digital Volume  74 of 0..124 (84 = 0 dB, 1 dB steps, so 74 = -10 dB); cap 84
@@ -48,6 +60,14 @@
       runs ("audio-tone ctl set 'DEC3 Volume' <n>", 84..104), aim for loud speech at 10-20 cm
       peaking near -12 dBFS without clipped samples, then put the value here and rebuild the
       vendor image. The digital gain raises the floor as much as the speech.
+  Earpiece gains (what the path writes when it is enabled; in a call on the phone, -20 dB was a
+  little quiet):
+    EAR PA Gain          POS_2_DB (of POS_6_DB, POS_2_DB); never POS_6_DB
+    RX1 Digital Volume  64 of 0..124 (84 = 0 dB, so 64 = -20 dB); cap 84
+  Call volume: in a call the HAL itself writes the digital gain of the call's device (RX1 for the
+  earpiece, RX5 for the speaker), 64..84 linear in Android's call volume, right after the path
+  (patch hardware_qcom-caf_msm8960_audio-q20-voice-call-codec-volume.patch): without calibration
+  data the DSP refuses its own voice volume index.
   devices/classic/android/device/audio/hosttest/ checks every name and value of this file against
   the card's control list and refuses gains above the caps.
 -->
@@ -55,6 +75,9 @@
     <!-- Front end to back end and back end to front end (audio DSP): not connected. -->
     <ctl name="SLIMBUS_0_RX Audio Mixer MultiMedia1" value="0" />
     <ctl name="MultiMedia1 Mixer SLIM_0_TX" value="0" />
+    <!-- Voice processing of the audio DSP to and from the back ends: not connected. -->
+    <ctl name="SLIM_0_RX_Voice Mixer CSVoice" value="0" />
+    <ctl name="Voice_Tx Mixer SLIM_0_TX_Voice" value="0" />
 
     <!-- Codec receive mixers and DSM muxes: nothing selected. -->
     <ctl name="RX1 MIX1 INP1" value="ZERO" />
@@ -116,6 +139,7 @@
     <ctl name="HPHR_PA_MIXER AUX_PGA_R_INV Switch" value="0" />
     <ctl name="DAC1 Switch" value="0" />
     <ctl name="HPHL DAC Switch" value="0" />
+    <ctl name="EAR PA Gain" value="POS_2_DB" />
 
     <!-- Gains: every codec gain at its lowest (the kernel's card sets the same at boot). -->
     <ctl name="LINEOUT1 Volume" value="0" />
@@ -214,5 +238,23 @@
         <ctl name="SLIM TX7 MUX" value="DEC3" />
         <ctl name="ADC4 Volume" value="2" />
         <ctl name="DEC3 Volume" value="94" />
+    </path>
+
+    <!-- Earpiece: RX1 -> RX1 mixer -> DAC1 -> EAR PA -> EAR. EAR PA Gain at its lower value
+         (+2 dB) on purpose, also here; the digital gain after the muxes, so it goes down first
+         when the path is reset. -->
+    <path name="handset">
+        <ctl name="RX1 MIX1 INP1" value="RX1" />
+        <ctl name="DAC1 Switch" value="1" />
+        <ctl name="EAR PA Gain" value="POS_2_DB" />
+        <ctl name="RX1 Digital Volume" value="64" />
+    </path>
+
+    <!-- Use case of a voice call (CS-Voice front end, PCM device 3): the DSP's voice processing
+         to SLIMBUS_0_RX and from SLIMBUS_0_TX. The HAL applies it after the device paths and
+         before it opens the voice PCM; q6voice.c refuses to start without both. -->
+    <path name="voice-call">
+        <ctl name="SLIM_0_RX_Voice Mixer CSVoice" value="1" />
+        <ctl name="Voice_Tx Mixer SLIM_0_TX_Voice" value="1" />
     </path>
 </mixer>

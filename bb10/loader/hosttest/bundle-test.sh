@@ -27,10 +27,10 @@ mkdir -p "$work"
 release_options="Q20_USB Q20_STAY_AWAKE Q20_TFT_WDT Q20_WIFI Q20_TZ_WDT Q20_SD Q20_FB Q20_INPUT Q20_SMP Q20_GPU
 MSM_KGSL KGSL_PER_PROCESS_PAGE_TABLE Q20_CLK_MEASURE Q20_USB_WATCH Q20_BATT Q20_VIB Q20_SENSORS Q20_BT"
 # q20_android_test_defconfig: the release options and the test aids that the words of development.json switch on
-# (q20_touch=debug, androidboot.q20.data=ram, q20_audio=, q20_audio_amp=, q20_idle=, q20_torch=, q20_cam=v4l2,
-# q20_cpufreq=, q20_screenoff=, q20_charge=, q20_standby=). It builds in the test initramfs.
-test_options="$release_options Q20_INPUT_LOG Q20_TMPFS_USER_XATTR Q20_AUDIO_PROBE Q20_AUDIO_PLAY Q20_IDLE Q20_TORCH
-Q20_CAMERA_PROBE Q20_CAMERA_CAPTURE Q20_CPUFREQ_MUX Q20_SCREENOFF Q20_CHARGE Q20_STANDBY"
+# (q20_touch=debug, androidboot.q20.data=ram, q20_audio=, q20_audio_amp=, q20_audio_voice=, q20_idle=, q20_torch=,
+# q20_cam=v4l2, q20_cpufreq=, q20_screenoff=, q20_charge=, q20_standby=, q20_modem=). It builds in the test initramfs.
+test_options="$release_options Q20_INPUT_LOG Q20_TMPFS_USER_XATTR Q20_AUDIO_PROBE Q20_AUDIO_PLAY SND_SOC_VOICE Q20_IDLE
+Q20_TORCH Q20_CAMERA_PROBE Q20_CAMERA_CAPTURE Q20_CPUFREQ_MUX Q20_SCREENOFF Q20_CHARGE Q20_STANDBY Q20_MODEM"
 test_initramfs=/src/q20-initramfs-test/initramfs.list
 # What q20_android_defconfig had before it got the drivers: the watchdogs, USB and Wi-Fi only.
 minimal_options="Q20_USB Q20_STAY_AWAKE Q20_TFT_WDT Q20_WIFI Q20_TZ_WDT"

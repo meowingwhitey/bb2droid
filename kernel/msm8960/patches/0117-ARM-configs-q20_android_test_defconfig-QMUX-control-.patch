@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ARM: configs: q20_android_test_defconfig: QMUX control
+ channels
+
+CONFIG_Q20_MODEM=y (board-q20-modem.c; q20_modem= on the command line,
+default off).  CONFIG_MSM_SMD_PKT and CONFIG_MSM_RMNET are off in the
+test configuration: their devices would load the modem through PIL when
+opened, and board-q20-modem.c takes the smdcntl names.
+---
+ arch/arm/configs/q20_android_test_defconfig | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/arch/arm/configs/q20_android_test_defconfig b/arch/arm/configs/q20_android_test_defconfig
+index 1a24249..4199dc2 100644
+--- a/arch/arm/configs/q20_android_test_defconfig
++++ b/arch/arm/configs/q20_android_test_defconfig
+@@ -483,3 +483,6 @@ CONFIG_Q20_CPUFREQ_MUX=y
+ CONFIG_Q20_SCREENOFF=y
+ CONFIG_Q20_CHARGE=y
+ CONFIG_Q20_STANDBY=y
++CONFIG_Q20_MODEM=y
++# CONFIG_MSM_SMD_PKT is not set
++# CONFIG_MSM_RMNET is not set

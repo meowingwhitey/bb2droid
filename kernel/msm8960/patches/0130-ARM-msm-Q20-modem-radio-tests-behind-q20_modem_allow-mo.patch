@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ARM: msm: Q20: modem: radio tests behind q20_modem_allow=mode
+
+With a SIM of a network that gives this phone no LTE, the modem stays
+on UMTS although LTE is in its mode preference.  To see whether LTE
+gives data, and why the network refuses it, a client must be able to
+ask for LTE only for a while and to make the modem register afresh.
+
+A new word of q20_modem_allow= opens two messages:
+
+  q20_modem_allow=mode (with the others: wms,voice,mode)
+
+- NAS set system selection preference 0x0033 with exactly two TLVs,
+  both required: the mode preference (0x11, two bytes, GSM 0x04, UMTS
+  0x08 and LTE 0x10 bits only, at least one) and the change duration
+  (0x17, one byte, which must be 0x00: until the next power cycle).
+- DMS set operating mode 0x002E with the mode TLV (0x01) only, online
+  (0x00) or low power (0x01): airplane mode and back.
+
+The modem forgets both at its next start and writes neither to its
+settings.  Refused: a permanent preference (0x01), band, roaming,
+network selection, service domain, usage and voice domain preferences;
+persistent low power, offline, factory test, reset and shutdown.  CTL
+get client ID for NAS and DMS was allowed already.  /proc/q20_modem
+prints the words in effect, e.g. wms,voice,mode.
+
+---
+ arch/arm/mach-msm/board-q20-modem.c | 51 +++++++++++++++++++++++++++++++-----
+ 1 file changed, 45 insertions(+), 6 deletions(-)
+
+diff --git a/arch/arm/mach-msm/board-q20-modem.c b/arch/arm/mach-msm/board-q20-modem.c
+--- a/arch/arm/mach-msm/board-q20-modem.c
++++ b/arch/arm/mach-msm/board-q20-modem.c
+@@ -74,6 +74,15 @@
+  * delete, modify tag, set memory status, set primary client, set SMSC;
+  * VOICE manage calls, burst DTMF, supplementary services, settings.
+  *
++ * q20_modem_allow=mode (alone or with the others, e.g. wms,voice,mode) adds NAS set system
++ * selection preference with the mode preference (0x11: GSM, UMTS and LTE bits only, at least
++ * one) and the change duration (0x17), both required and nothing else.  The change duration
++ * must be 0x00, until the next power cycle: the modem forgets the setting at its next start and
++ * never writes it to its settings (0x01, permanent, is refused).  It also adds DMS set operating
++ * mode with the mode TLV (0x01) only, low power (0x01) or online (0x00): airplane mode and back,
++ * which a modem start undoes (persistent low power, offline, reset and the others are refused).
++ * For tests of the radio technologies, such as LTE only, and of a fresh registration.
++ *
+  * With q20_modem= other than off, /dev/mem refuses shared memory, the APCS
+  * IPC page and the A2 BAM (q20_devmem_ok(), called by drivers/char/mem.c),
+  * so a /dev/mem tool and this driver never share a channel.
+@@ -158,6 +167,7 @@
+ 
+ #define Q20_MDM_ALLOW_WMS	(1 << 0)	/* q20_modem_allow=wms */
+ #define Q20_MDM_ALLOW_VOICE	(1 << 1)	/* q20_modem_allow=voice */
++#define Q20_MDM_ALLOW_MODE	(1 << 2)	/* q20_modem_allow=mode */
+ 
+ int q20_mdm_mode;		/* Q20_MDM_OFF, _CNTL, _DATA */
+ bool q20_mdm_early;		/* q20_modem=dataearly: the A2 BAM taken over at arch_initcall */
+@@ -180,7 +190,7 @@
+ }
+ early_param("q20_modem", q20_mdm_setup);
+ 
+-/* q20_modem_allow=wms | voice | wms,voice | off (default): see the top of this file. */
++/* q20_modem_allow=wms, voice and mode, comma-separated, or off (default): see the top of this file. */
+ static int __init q20_mdm_allow_setup(char *p)
+ {
+ 	char *w;
+@@ -191,8 +201,10 @@
+ 			allow |= Q20_MDM_ALLOW_WMS;
+ 		else if (!strcmp(w, "voice"))
+ 			allow |= Q20_MDM_ALLOW_VOICE;
++		else if (!strcmp(w, "mode"))
++			allow |= Q20_MDM_ALLOW_MODE;
+ 		else if (strcmp(w, "off")) {
+-			pr_warn("q20_modem_allow=%s ignored: wms, voice, wms,voice or off\n", w);
++			pr_warn("q20_modem_allow=%s ignored: wms, voice and mode, comma-separated, or off\n", w);
+ 			return 0;
+ 		}
+ 	}
+@@ -363,6 +375,11 @@
+  *   VOICE    0x0029   start continuous DTMF                 0x01 call ID and digit
+  *   VOICE    0x002A   stop continuous DTMF                  0x01 call ID
+  *   VOICE    0x002F   get all call info                     none
++ *   NAS      0x0033   set system selection preference       0x11 mode preference, 0x17 change
++ *                     (q20_modem_allow=mode; values checked  duration (both required)
++ *                     in q20_mdm_qmi_check)
++ *   DMS      0x002E   set operating mode (q20_modem_allow=   0x01 mode: 0x00 online or 0x01 low
++ *                     mode; value checked there too)         power only
+  *
+  * CTL get client ID (0x22) then also accepts WMS or VOICE.  Not here: WMS reset, delivery setting (0x32),
+  * delete (0x24), modify tag, set memory status (0x3B), set primary client, set SMSC address (0x35:
+@@ -388,6 +405,8 @@
+ 	{ Q20_QMI_VOICE, 0x0029, Q20_MDM_ALLOW_VOICE, "\x01", "\x01" },
+ 	{ Q20_QMI_VOICE, 0x002A, Q20_MDM_ALLOW_VOICE, "\x01", "\x01" },
+ 	{ Q20_QMI_VOICE, 0x002F, Q20_MDM_ALLOW_VOICE, "", "" },
++	{ Q20_QMI_NAS, 0x0033, Q20_MDM_ALLOW_MODE, "\x11\x17", "\x11\x17" },
++	{ Q20_QMI_DMS, 0x002E, Q20_MDM_ALLOW_MODE, "\x01", "\x01" },
+ };
+ 
+ static u16 q20_le16(const u8 *p)
+@@ -496,6 +515,22 @@
+ 				    (*msg == 0x0021 && !q20_mdm_tlvs_only(b, hdr, n, "\x01", 1)) ||
+ 				    (*msg == 0x004D && !q20_mdm_tlvs_only(b, hdr, n, "\x01", 1))))
+ 		return -EPERM;		/* e.g. autoconnect (0x33, 0x10): kept by the modem across power cycles */
++	if (*svc == Q20_QMI_NAS && *msg == 0x0033) {
++		/* Until the next power cycle only (0x00; 0x01 would be written to the modem's settings),
++		 * and a mode preference of GSM (0x04), UMTS (0x08) and LTE (0x10) bits, at least one. */
++		v = q20_mdm_tlv(b, hdr, n, 0x17, &l);
++		if (!v || l != 1 || v[0] != 0x00)
++			return -EPERM;
++		v = q20_mdm_tlv(b, hdr, n, 0x11, &l);
++		if (!v || l != 2 || !q20_le16(v) || (q20_le16(v) & ~0x001C))
++			return -EPERM;
++	}
++	if (*svc == Q20_QMI_DMS && *msg == 0x002E) {
++		/* Online (0x00) or low power (0x01) only: never persistent low power, offline or reset. */
++		v = q20_mdm_tlv(b, hdr, n, 0x01, &l);
++		if (!v || l != 1 || v[0] > 0x01)
++			return -EPERM;
++	}
+ 	if (*svc == Q20_QMI_CTL && (*msg == 0x0022 || *msg == 0x0023) && !q20_mdm_tlvs_only(b, hdr, n, "\x01", 1))
+ 		return -EPERM;
+ 	if (*svc == Q20_QMI_CTL && *msg == 0x0022) {
+@@ -1171,8 +1206,11 @@
+ 		   q20_mdm_mode == Q20_MDM_CNTL ? "cntl" : "off",
+ 		   q20mdm.irq_on ? "requested" : "not requested", q20mdm.irqs,
+ 		   q20mdm.stopped ? "stopped (panic or restart)" : "running");
+-	seq_printf(m, "q20_modem_allow=%s\n", q20_mdm_allow == (Q20_MDM_ALLOW_WMS | Q20_MDM_ALLOW_VOICE) ? "wms,voice" :
+-		   q20_mdm_allow == Q20_MDM_ALLOW_WMS ? "wms" : q20_mdm_allow == Q20_MDM_ALLOW_VOICE ? "voice" : "off");
++	seq_printf(m, "q20_modem_allow=%s%s%s%s%s%s\n", q20_mdm_allow & Q20_MDM_ALLOW_WMS ? "wms" : "",
++		   (q20_mdm_allow & Q20_MDM_ALLOW_WMS) && (q20_mdm_allow & ~Q20_MDM_ALLOW_WMS) ? "," : "",
++		   q20_mdm_allow & Q20_MDM_ALLOW_VOICE ? "voice" : "",
++		   (q20_mdm_allow & Q20_MDM_ALLOW_VOICE) && (q20_mdm_allow & Q20_MDM_ALLOW_MODE) ? "," : "",
++		   q20_mdm_allow & Q20_MDM_ALLOW_MODE ? "mode" : "", q20_mdm_allow ? "" : "off");
+ 	if (q20mdm.smsm && q20mdm.smsm_n > SMSM_MODEM_STATE)
+ 		seq_printf(m, "smsm: apps 0x%08x modem 0x%08x (read only)\n",
+ 			   __raw_readl(q20mdm.smsm + SMSM_APPS_STATE), __raw_readl(q20mdm.smsm + SMSM_MODEM_STATE));
+@@ -1321,9 +1359,10 @@
+ 	register_reboot_notifier(&q20_mdm_reboot_nb);
+ 	pr_info("%d of the %d QMUX control channels found; /dev/smdcntl0-9 adopt theirs at the first open (nothing written before)\n",
+ 		found, Q20_MDM_NCH);
+-	pr_info("SMS (WMS) %s, call control (VOICE) %s (q20_modem_allow=)\n",
++	pr_info("SMS (WMS) %s, call control (VOICE) %s, mode preference until power cycle and low power/online (NAS, DMS) %s (q20_modem_allow=)\n",
+ 		q20_mdm_allow & Q20_MDM_ALLOW_WMS ? "allowed" : "refused",
+-		q20_mdm_allow & Q20_MDM_ALLOW_VOICE ? "allowed" : "refused");
++		q20_mdm_allow & Q20_MDM_ALLOW_VOICE ? "allowed" : "refused",
++		q20_mdm_allow & Q20_MDM_ALLOW_MODE ? "allowed" : "refused");
+ 	if (q20_mdm_mode == Q20_MDM_DATA)
+ 		q20_bd_init();
+ 	return 0;

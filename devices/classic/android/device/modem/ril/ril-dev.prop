@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright The bb2droid Authors
+# Telephony properties of the dev flavour only (→ /vendor/build.prop; BoardConfigRil.mk adds this file when
+# BB2DROID_FLAVOUR is dev, after ril.prop). The standard flavour has no telephony, so neither is set there
+# (unset = off). The RIL's SMS and call control subsets: on. The kernel still refuses WMS and VOICE unless
+# booted with q20_modem_allow=wms,voice (patch 0124); without it the RIL logs that each client was refused
+# and answers their requests REQUEST_NOT_SUPPORTED. They go with config_sms_capable=true and
+# config_voice_capable=true (overlay-telephony-dev/, dev only). Emergency numbers stay refused by the RIL.
+ro.vendor.q20.ril.sms=on
+ro.vendor.q20.ril.voice=on

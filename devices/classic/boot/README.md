@@ -166,7 +166,7 @@ the HAL in the build record) while the last `q20_bt=` word of the command line i
 | `q20_bl=on` | Display backlight control |
 | `androidboot.q20.gfx=adreno` | Renderer: `sw` (software, the default), `sw-ion`, or `adreno` (GPU; needs the driver described in `devices/classic/android/graphics`). Use `sw` with an image built without that driver |
 | `androidboot.q20.fps=60` | Refresh rate the graphics HAL reports (10 to 60) |
-| `androidboot.q20.headless=0` | `1` would boot without the display services |
+| `androidboot.q20.headless=1` | boot without the display services (absent or `0`: with them; the development line leaves it out) |
 | `androidboot.q20.bootanim=1` | Shows the boot animation |
 
 ### Audio (test kernel only)
@@ -181,9 +181,10 @@ the HAL in the build record) while the last `q20_bt=` word of the command line i
 | `,adoptsat` | With `play`: serves the DSP's SLIMbus satellite at the logical address BB10 gave it (it never reports present again); without it the DSP cannot start its output port |
 | `,slimlog` | With `play`: logs every SLIMbus manager message and the PLL4 state. For debugging only |
 | `q20_audio_amp=pm:18` | The speaker amplifier's enable, PM8921 GPIO 18 (active high). The card switches it with the speaker path (on after the line-out amplifiers, off before them); `/sys/kernel/q20_audio/amp` switches it by hand for tests. Without it nothing switches the amplifier and the speaker stays silent |
+| `q20_audio_voice=on` | The voice of circuit-switched calls through the audio DSP (default off): the DSP's voice services take the commands of such a call, through the card's two AFE ports alone, and the card gets PCM device 3 (`CS-Voice`). Needs `q20_audio=play` and `CONFIG_SND_SOC_VOICE` (test configuration). The `standard` flavour refuses the word |
 
-`development.json` carries `q20_audio=play,pll4vote,rebootbus,adoptsat q20_audio_amp=pm:18`, so a `dev`
-image's test kernel brings up the speaker at boot; `default.json` has no audio switch, and the release
+`development.json` carries `q20_audio=play,pll4vote,rebootbus,adoptsat q20_audio_amp=pm:18 q20_audio_voice=on`,
+so a `dev` image's test kernel brings up the speaker at boot and opens the voice front end; `default.json` has no audio switch, and the release
 kernel has none of these options. On the phone, with those words, the speaker plays at 16 and 48 kHz
 without a pop (44.1 kHz still underruns). `dev` images carry the CAF audio HAL for this card
 (`Q20_AUDIO_HAL=caf`, `devices/classic/android/device/audio/`), which opens it at 48 kHz only;
@@ -270,6 +271,13 @@ switch and the camera power-up happen only when written to their `/proc` files.
 [`kernel/msm8960/README.md`](../../../kernel/msm8960/README.md), "Krait clock switch", "Slower
 polls while the screen is blanked" and "Standby while blanked", say what the kernel reads and
 writes.
+
+### Modem (test kernel only)
+
+| Switch | Meaning |
+|---|---|
+| `q20_modem=data` (or `off`, `cntl`, `dataearly`) | Needs `CONFIG_Q20_MODEM`. `cntl`: `/dev/smdcntl0-9`, the QMUX control channels BB10 left open, adopted at their first open; only QMI requests of the kernel's allow-list pass (no voice, SMS, operating mode, SIM PIN or profile writes, except what `q20_modem_allow=` adds). `data`: and `rmnet0` on the A2 BAM-DMUX channel BB10's packet data call uses, taken over at its first `up`; `dataearly` takes it over during boot. `cat /proc/q20_modem` shows the channels, the A2 state and counters. With any value but `off`, `/dev/mem` refuses the modem's shared memory, its interrupt register page and the A2 BAM (tools that read them need `q20_modem=off`). The development line has `data` |
+| `q20_modem_allow=wms,voice` (or `off`, the default; words `wms`, `voice`, `mode`, comma-separated) | Needs a `q20_modem=` other than `off`. Adds messages to the kernel's QMI allow-list: `wms` the RIL's SMS messages, `voice` its call control (`ril-dev.prop` switches both on in the RIL), `mode` NAS set system selection preference (the mode preference only, until the modem's next power cycle) and DMS set operating mode (low power or online only), for radio tests with `qmi-query mode` and `radio`. The modem keeps neither `mode` setting after its next start. The development line does not carry the word |
 
 ### Charging (test kernel only)
 

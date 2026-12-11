@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] hal: msm8960: call volume as the codec's digital gain
+
+The audio DSP of the Q20 has no volume calibration table for the voice
+of a call (there is no ACDB data), so it answers the volume index that
+"Voice Rx Volume" sends with status 3 (unsupported). The call volume of
+Android therefore never changed what was heard: on the phone every
+volume key press during a call was refused, and the earpiece stayed at
+its fixed level of mixer_paths.xml (-20 dB).
+
+platform_set_voice_volume() now also writes the codec's digital gain of
+the device the call plays on: "RX1 Digital Volume" for the earpiece,
+"RX5 Digital Volume" for the speaker. Android's call volume, 0 to
+100 %, maps linearly onto 64..84 (1 dB steps, 84 = 0 dB), so from the
+old fixed earpiece level up to the cap that mixer_paths.xml documents.
+With Android's five call volume steps that is -16, -12, -8, -4 and
+0 dB. The volume index still goes to the DSP as before.
+
+A device's mixer path writes its own fixed gain when it is enabled, so
+voice_update_devices_for_all_voice_usecases() sets the call volume
+again after a device change during a call (earpiece to speaker and
+back). voice_start_usecase() already did so after it selects the
+device.
+
+Only with ro.vendor.q20.audio.voice=true, like the rest of the voice
+code (the earlier patch returns before this). Media is not affected.
+---
+ hal/msm8960/platform.c | 61 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ hal/voice.c            |  3 +++
+ 2 files changed, 64 insertions(+)
+
+diff --git a/hal/msm8960/platform.c b/hal/msm8960/platform.c
+index 3d67a6d..3627c88 100644
+--- a/hal/msm8960/platform.c
++++ b/hal/msm8960/platform.c
+@@ -1264,6 +1264,65 @@ int platform_stop_voice_call(void *platform, uint32_t vsid)
+     return ret;
+ }
+ 
++/*
++ * Q20: the audio DSP has no volume calibration table for the voice of a call (there is no ACDB
++ * data), so it refuses the volume index that "Voice Rx Volume" sends (status 3, unsupported) and
++ * the call volume never changed. The call volume is applied as the codec's digital gain of the
++ * device the call plays on instead: the earpiece (RX1) or the speaker (RX5). Android's call
++ * volume, 0 to 100 %, maps linearly onto Q20_CALL_GAIN_MIN..Q20_CALL_GAIN_MAX (1 dB steps,
++ * 84 = 0 dB): from -20 dB, the fixed earpiece level before, to 0 dB, the cap of mixer_paths.xml.
++ * A device's mixer path writes its own fixed value when it is enabled; voice.c sets the call
++ * volume again after every device change of a call.
++ */
++#define Q20_CALL_GAIN_MIN 64
++#define Q20_CALL_GAIN_MAX 84
++
++static void q20_set_call_codec_gain(struct audio_device *adev, int percent)
++{
++    struct listnode *node;
++    struct audio_usecase *usecase;
++    struct mixer_ctl *ctl;
++    snd_device_t snd_device = SND_DEVICE_NONE;
++    const char *name;
++    int gain;
++
++    list_for_each(node, &adev->usecase_list) {
++        usecase = node_to_item(node, struct audio_usecase, list);
++        if (usecase->type == VOICE_CALL) {
++            snd_device = usecase->out_snd_device;
++            break;
++        }
++    }
++    switch (snd_device) {
++    case SND_DEVICE_OUT_HANDSET:
++    case SND_DEVICE_OUT_VOICE_HANDSET:
++        name = "RX1 Digital Volume";
++        break;
++    case SND_DEVICE_OUT_SPEAKER:
++    case SND_DEVICE_OUT_VOICE_SPEAKER:
++        name = "RX5 Digital Volume";
++        break;
++    default:
++        ALOGD("%s: the call is not on the earpiece or the speaker (device %d); codec gain unchanged",
++              __func__, snd_device);
++        return;
++    }
++    if (percent < 0)
++        percent = 0;
++    if (percent > 100)
++        percent = 100;
++    gain = Q20_CALL_GAIN_MIN + (percent * (Q20_CALL_GAIN_MAX - Q20_CALL_GAIN_MIN) + 50) / 100;
++    ctl = mixer_get_ctl_by_name(adev->mixer, name);
++    if (!ctl) {
++        ALOGE("%s: Could not get ctl for mixer cmd - %s", __func__, name);
++        return;
++    }
++    if (mixer_ctl_set_value(ctl, 0, gain) < 0)
++        ALOGE("%s: %s = %d failed", __func__, name, gain);
++    else
++        ALOGD("%s: %s = %d (call volume %d %%)", __func__, name, gain, percent);
++}
++
+ int platform_set_voice_volume(void *platform, int volume)
+ {
+     struct platform_data *my_data = (struct platform_data *)platform;
+@@ -1283,6 +1342,8 @@ int platform_set_voice_volume(void *platform, int volume)
+ #endif
+     if (!property_get_bool(VOICE_CALL_PROPERTY, false))
+         return -ENOSYS;
++    // voice_set_volume() passes 100 minus Android's call volume.
++    q20_set_call_codec_gain(adev, 100 - volume);
+     // Voice volume levels are mapped to adsp volume levels as follows.
+     // 100 -> 5, 80 -> 4, 60 -> 3, 40 -> 2, 20 -> 1  0 -> 0
+     // But this values don't changed in kernel. So, below change is need.
+diff --git a/hal/voice.c b/hal/voice.c
+index 8013db7..0ebd2b1 100644
+--- a/hal/voice.c
++++ b/hal/voice.c
+@@ -553,6 +553,9 @@ void voice_update_devices_for_all_voice_usecases(struct audio_device *adev)
+             select_devices(adev, usecase->id);
+         }
+     }
++    // The new device's mixer path wrote its fixed gain; put the call volume back (platform.c).
++    if (adev->mode == AUDIO_MODE_IN_CALL)
++        voice_set_volume(adev, adev->voice.volume);
+ }
+ 
+ 

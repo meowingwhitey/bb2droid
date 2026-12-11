@@ -219,6 +219,28 @@ list of framework HALs); that file carries no copyright or licence line.
 for the Zinwa Q25, <https://github.com/aimindseye/zinwaq25-sableos> (`Apache-2.0`). No text
 was taken; the mapping was written for this file.
 
+### A8. Android Open Source Project: RIL interface headers
+
+- **Purpose here:** the host test of the QMI RIL library builds it on a computer against the
+  interface rild and libril define:
+  `devices/classic/android/device/modem/ril/hosttest/include/telephony/ril.h`, `ril_cdma_sms.h`,
+  `ril_nv_items.h`, `ril_msim.h`. The Android build uses the tree's own headers (`ril_headers`), not
+  these copies.
+- **Upstream:** `include/telephony/` of `hardware/ril`,
+  <https://github.com/LineageOS-UL/android_hardware_ril>, commit
+  `f455917c22a10dfc4c79b1881bfc5b96560e5204` (the LineageOS 19.1 tree of C1/C2).
+- **Licence:** `Apache-2.0`, <https://www.apache.org/licenses/LICENSE-2.0>.
+- **Required notice** (file headers, kept):
+
+  > Copyright (C) 2006 The Android Open Source Project
+
+  > Copyright (C) 2014 The Android Open Source Project
+
+- **Modified by bb2droid:** no; byte-identical to upstream.
+- **Where it ends up:** in this repository only (host tests); not in images.
+
+They remain under their original licence.
+
 ---
 
 ## B. Patched by this repository
@@ -380,14 +402,17 @@ It remains under its original licence.
 
 - **Purpose here:** `android/patches/hardware_qcom-caf_msm8960_audio-q20-voice-call-switch.patch`,
   written for this project: a build switch, `AUDIO_FEATURE_DISABLED_VOICE_CALL`, under which the
-  HAL starts no voice call, never loads the CSD client and writes no voice mixer control. The
-  device tree sets it. The patched HAL, `audio.primary.msm8960`, plays to the speaker in `dev`
-  images.
+  HAL starts no voice call, never loads the CSD client and writes no voice mixer control; and
+  `android/patches/hardware_qcom-caf_msm8960_audio-q20-voice-call-property.patch`, also written for
+  this project: the same refusals at run time unless the vendor property
+  `ro.vendor.q20.audio.voice` is `true` (the device tree sets it for `dev` images only), and voice
+  PCM periods the msm8960 kernel accepts. The device tree no longer sets the build switch. The
+  patched HAL, `audio.primary.msm8960`, plays to the speaker in `dev` images.
 - **Upstream:** <https://github.com/followmsi/android_hardware_qcom_audio>, branch
   `lineage-19.1-caf-msm8960` (commit `7d62e7d4ccbd600b09210c51bd2ab44853b484de`; C4).
 - **Licence:** `Apache-2.0`, <https://www.apache.org/licenses/LICENSE-2.0>, per the headers of
-  the two source files the patch changes (`hal/voice.c`, `hal/msm8960/platform.c`); the third
-  file, `hal/Android.mk`, has no header. The project has no top-level licence file (C4).
+  the source files the patches change (`hal/voice.c`, `hal/voice.h`, `hal/msm8960/platform.c`);
+  `hal/Android.mk` has no header. The project has no top-level licence file (C4).
 - **Required notice** (the headers of the changed files):
 
   > Copyright (c) 2013-2015, The Linux Foundation. All rights reserved.
@@ -395,9 +420,9 @@ It remains under its original licence.
   >
   > Copyright (C) 2013 The Android Open Source Project
 
-  (`hal/voice.c` says 2013-2014 for The Linux Foundation.) The patch keeps both headers
-  unchanged.
-- **Modified by bb2droid:** yes, by that patch.
+  (`hal/voice.c` and `hal/voice.h` say 2013-2014 for The Linux Foundation.) The patches keep the
+  headers unchanged.
+- **Modified by bb2droid:** yes, by those two patches.
 - **Where it ends up:** patch file in this repository; the patched HAL
   (`/vendor/lib/hw/audio.primary.msm8960.so`) is in `dev` images only; `standard` images carry
   AOSP's stub HAL instead.

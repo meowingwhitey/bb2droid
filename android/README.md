@@ -41,6 +41,7 @@ Every image is built as one of two flavours. The definition is
 | Hardware test app (`/vendor/app/Q20HwTest`, built from `tools/hwtest-app`) | included | included |
 | Primary audio HAL (`Q20_AUDIO_HAL`) | stub `audio.primary.default`, no sound, fixed (the release kernel has no sound card) | CAF `audio.primary.msm8960` by default, for the test kernel's sound card: speaker and handset microphone (mono), 48 kHz (`devices/classic/android/device/audio/`); the release assembly wants `q20_audio=play` and `q20_audio_amp=` on the command line |
 | Camera HAL (`Q20_CAMERA_HAL`) | none, fixed (the release kernel has neither the torch nor the capture driver) | `camera.q20` by default (`devices/classic/android/device/camera/`): rear and front cameras through the test kernel's capture nodes (`q20_cam=v4l2`), preview, YUV and JPEG made on the CPU, and the torch (`q20_torch=on`) as the rear camera's flash and the flashlight tile's torch; without capture nodes, the torch only |
+| Telephony (`Q20_WITH_TELEPHONY`) | off, fixed (no decision yet; the release kernel has no QMUX devices) | off by default; `true` (from the environment) builds rild with the QMI RIL `libq20-ril` (`devices/classic/android/device/modem/ril/`) for the test kernel's `/dev/smdcntl0` and `rmnet0` (boot word `q20_modem=data`): SIM, registration, signal and mobile data (held until `setprop vendor.q20.ril.data on`, see `ril.prop`); SMS and calls with the boot word `q20_modem_allow=wms,voice` (`ril-dev.prop`), a call's audio with `q20_audio_voice=on`. See the APN note below |
 | BB10's Wi-Fi and Bluetooth files, and the GPU microcode `a225p5_pm4.fw` of the driver files, in the vendor image (`Q20_FIRMWARE_IN_IMAGE=true`) | refused: the installer copies them from the phone to the card | allowed, for bring-up without the installer |
 | Release assembly | needs the build record, a release kernel configuration and a command line without the debug switches | no extra rules |
 
@@ -48,6 +49,10 @@ The image carries its flavour as `ro.vendor.q20.flavour` in `/vendor/build.prop`
 their defaults from it, so a standard image keeps those guarantees even when booted with a development
 command line. What `standard` still does not have (SELinux enforcing, a `user` build, encrypted user
 data, verified boot, hardware-backed keys) is listed in [`docs/security.md`](../docs/security.md).
+
+With telephony, on BB10, set the mobile network APN to your carrier's LTE APN (Settings > Network
+Connections > Mobile Network > APN) before starting Android. The modem's LTE attach uses it; with
+an APN the network does not know, the network refuses LTE and the phone stays on 3G.
 
 ## What you need
 

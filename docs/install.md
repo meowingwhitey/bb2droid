@@ -32,9 +32,10 @@ takes you from a rooted BlackBerry Classic to a running Android, and back.
   app, or from a dialog shown after BB10 has booted, you start Android.
 - Android 12L (LineageOS 19.1) on a microSD card. Restarting Android brings BB10 back.
 
-Android on this phone is not complete. There is no sound, no telephony, no camera and no GPS, and
-the battery is charged without supervision by Android. Read the
-[status table](status.md) before you start.
+Android on this phone is not complete. There is no camera and no GPS. Sound, and in images built
+for it telephony, exist only in `dev` images with the test kernel: no VoLTE, no emergency calls.
+The battery is charged without supervision by Android. Read the [status table](status.md) before
+you start.
 
 ## Risks
 
@@ -56,7 +57,8 @@ Read all of this first.
   you cannot afford to lose or expose.
 - **Charging.** Android does not control the charger. Do not leave the phone charging unattended
   while Android runs.
-- **No calls while Android runs, emergency calls included.**
+- **No emergency calls while Android runs.** Other calls work only in `dev` images built with
+  telephony, with the test kernel ([Mobile network](#mobile-network-dev-images-with-telephony)).
 
 bb2droid does not write to the phone's boot areas, OS partitions or modem calibration data.
 What it places on the phone is listed in [removal.md](removal.md).
@@ -573,6 +575,18 @@ If Android hangs: hold the power key for about 15 seconds. The phone resets and 
 - With the autostart hook: holding Volume Down for about half a minute from when the lock screen
   or home screen appears keeps the boot chooser from starting at all, this once. *Not yet run on
   a device.*
+
+## Mobile network (`dev` images with telephony)
+
+*Run on one phone.* Only images built with `Q20_WITH_TELEPHONY=true`
+([android/README.md](../android/README.md), "Flavours") use the modem, and only with the test
+kernel. Mobile data waits until `setprop vendor.q20.ril.data on` is given in a root shell. SMS and
+calls also need the boot word `q20_modem_allow=wms,voice`, which `development.json` does not
+carry. No VoLTE, no emergency calls, no airplane mode ([status](status.md)).
+
+Before you start Android, set the mobile network APN on BB10 to your carrier's LTE APN:
+Settings > Network Connections > Mobile Network > APN. The modem's LTE attach uses it. With an
+APN the network does not know, the network refuses LTE and the phone stays on 3G.
 
 ## Google apps (optional)
 

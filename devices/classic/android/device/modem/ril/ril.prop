@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright The bb2droid Authors
+# Telephony properties (→ /vendor/build.prop), only with Q20_WITH_TELEPHONY=true (BoardConfigRil.mk).
+# rild loads libq20-ril with these arguments: the kernel's QMUX device of DATA5_CNTL (boot word
+# q20_modem=cntl or data) and the data interface of BAM-DMUX channel 0. -l auto: rmnet0 (which the
+# kernel starts in 802.3) gets raw IP and the QoS header as WDA reports the port's format.
+vendor.rild.libpath=/vendor/lib/libq20-ril.so
+vendor.rild.libargs=-d /dev/smdcntl0 -i rmnet0 -l auto
+# SMS and call control: ro.vendor.q20.ril.sms and ro.vendor.q20.ril.voice are not set here (off unless
+# "on"); the dev flavour sets both on in ril-dev.prop, together with config_sms_capable=true
+# (overlay-telephony-dev/). Each also needs the kernel boot word q20_modem_allow=wms / voice / wms,voice.
+# Switch SMS on only together with config_sms_capable=true: without it telephony acknowledges every
+# received message as handled and drops it, and the network does not send it again.
+# A call's audio is the audio HAL's (dev flavour: audio/voice.prop and the boot word
+# q20_audio_voice=on). Emergency numbers are refused by the RIL (dial() in q20-ril.c).
+# One CALL_RING from the RIL per incoming call; telephony repeats it.
+ro.telephony.call_ring.multiple=false
+# Data held for now: SETUP_DATA_CALL answers a temporary failure (retry in 60 s) and the modem and
+# rmnet0 are left alone, so the A2 BAM takeover does not happen by itself in the first minute of boot.
+# To let it go ahead on the running phone: setprop vendor.q20.ril.data on (then "svc data disable;
+# svc data enable" to ask at once); setprop vendor.q20.ril.data hold holds new requests again.
+ro.vendor.q20.ril.data_default=hold
+# LTE/GSM/WCDMA, the preference the modem already has; the RIL never changes it.
+ro.telephony.default_network=9
+# No lock-screen prompt when the SIM is absent or not ready.
+keyguard.no_require_sim=true
+ro.com.android.dataroaming=false

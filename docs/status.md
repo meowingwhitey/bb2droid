@@ -47,8 +47,8 @@ without those test aids and is what `bb10/loader/make-boot-bundle.sh` takes by d
 not been booted on a phone. Nothing on this page was observed with it, with a `standard` image
 or with the plain ramdisk.
 
-The phone all observations come from has no SIM card. Nothing that needs one (calls, SMS, mobile
-data) has been tried.
+Calls, SMS and mobile data were tried with a SIM card in that phone, in `dev` images built with
+telephony and the test kernel. No other row needs a SIM.
 
 ## Handoff and boot
 
@@ -112,7 +112,7 @@ data) has been tried.
 | USB serial shell | working | device | Development boot configuration and `dev` images only; a `standard` image never starts it (not verified on a phone). Root, no authentication |
 | adb, MTP | untested | not verified | The init rules exist. Never used with the USB serial switch off |
 | USB host | not working | not verified | |
-| Mobile network: calls, SMS, data | not working | | BB10 starts the modem and it keeps running after the handoff, but Linux does not talk to it yet. No telephony in the build. Emergency calls are not possible. The test phone has no SIM card, so none of this has been tried. `tools/modem-probe` is a read-only check of the modem's shared-memory state before and after the handoff. On BB10 a modem without a SIM showed no change in any watched value over 36 minutes, so the probe can detect crash or stop markers after the handoff but cannot prove the modem alive |
+| Mobile network: calls, SMS, data | partly | device, host test | `dev` images built with `Q20_WITH_TELEPHONY=true`, with the test kernel and `q20_modem=data` (or `dataearly`); SMS and calls also need `q20_modem_allow=wms,voice`, which `development.json` does not carry, and a call's audio `q20_audio_voice=on`. Seen on one phone: the SIM loads, the phone registers on LTE and on 3G, and mobile data works on both (round trip about 75 ms on LTE). Calls went out and came in, from LTE by circuit-switched fallback, with audio both ways through the earpiece; the call volume keys change the codec's gain. An incoming SMS was delivered and a reply sent. Mobile data waits for `setprop vendor.q20.ril.data on` (`ril.prop`). The modem's LTE attach uses the APN set on BB10: with one the network does not know, the network refuses LTE and the phone stays on 3G ([android/README.md](../android/README.md)). Not possible: VoLTE (no IMS), emergency calls (refused by the RIL), airplane mode (radio power off is refused). The RIL also runs against a simulated modem in the host tests. Without such an image Linux does not use the modem. `tools/modem-probe` is a read-only check of the modem's shared-memory state before and after the handoff. On BB10 a modem without a SIM showed no change in any watched value over 36 minutes, so the probe can detect crash or stop markers after the handoff but cannot prove the modem alive |
 | GPS | not working | | Depends on the modem |
 | NFC, FM radio, video out | untested | | No support written |
 
@@ -154,7 +154,7 @@ data) has been tried.
 |---|---|---|---|
 | Speaker | untested | not verified | `dev` images: the CAF audio HAL plays to the speaker at 48 kHz through the test kernel's sound card (development boot configuration, `q20_audio=play`); not yet run on a phone. The kernel side has played test tones on a phone at 16 and 48 kHz. Fixed codec gains; Android's volume is applied in software. `standard` images: a stub HAL, no sound (the release kernel has no sound card) |
 | Microphone | untested | not verified | `dev` images: the CAF audio HAL records from the handset microphone, mono at 48 kHz, with a fixed gain (+10 dB digital); not yet run on a phone. The kernel side (patches 0094/0095) has recorded speech and taps on a phone. No second microphone, no echo or noise processing of its own (apps bring theirs) |
-| Earpiece | not working | | No paths in the audio HAL yet |
+| Earpiece | partly | device | Calls only: `dev` images with the voice property (`audio/voice.prop`) and a test kernel booted with `q20_audio_voice=on`. A call's audio was heard both ways, and the HAL wrote the call volume to the codec's digital gain (seen in the log). The gains are a starting value |
 | Headset jack and detection | not working | | |
 | Torch (flashlight tile) | untested | not verified | `dev` images with a test kernel booted with `q20_torch=on` (in `development.json`): the flashlight tile of Quick Settings switches the torch through the camera HAL (it is also the rear camera's flash); not yet run on a phone. The kernel side has lit the torch on a phone at BB10's level; it switches it off by itself after at most 300 s. `standard` images: no torch |
 | Camera | untested | not verified | `dev` images with a test kernel booted with `q20_cam=v4l2`: rear (8 MP, autofocus, the torch as flash) and front (2 MP) cameras through the kernel's raw capture nodes; preview, YUV and JPEG are made on the CPU (no camera ISP), with a small auto exposure, white balance and contrast autofocus. Photos are at most 3280x1852 (16:9) or 2464x1848 (4:3); preview up to 1280x960, video up to 720x480. Not yet run on a phone; the kernel side had not captured a frame on a phone either. Without the capture nodes, `dev` images list the torch's camera only, which cannot be opened. `standard` images: no camera |

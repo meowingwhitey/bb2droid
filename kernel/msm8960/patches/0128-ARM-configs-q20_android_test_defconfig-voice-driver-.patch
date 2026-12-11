@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ARM: configs: q20_android_test_defconfig: voice driver for
+ q20_audio_voice=on
+
+CONFIG_SND_SOC_VOICE=y builds q6voice.c, msm-pcm-voice.c and
+msm-pcm-voip.c.  Nothing of it acts without q20_audio_voice=on: the card
+has no voice front end, the APR transport refuses the DSP's voice
+services, and no device of msm-pcm-voip.c is ever registered.  The
+release configuration stays without sound.
+---
+ arch/arm/configs/q20_android_test_defconfig | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/arch/arm/configs/q20_android_test_defconfig b/arch/arm/configs/q20_android_test_defconfig
+index 4199dc2..eb50dfd 100644
+--- a/arch/arm/configs/q20_android_test_defconfig
++++ b/arch/arm/configs/q20_android_test_defconfig
+@@ -475,6 +475,7 @@ CONFIG_WCD9310_CODEC=y
+ CONFIG_Q20_AUDIO_PROBE=y
+ CONFIG_Q20_AUDIO_PLAY=y
+ CONFIG_SND_SOC_Q20_CLASSIC=y
++CONFIG_SND_SOC_VOICE=y
+ CONFIG_Q20_IDLE=y
+ CONFIG_Q20_TORCH=y
+ CONFIG_Q20_CAMERA_PROBE=y

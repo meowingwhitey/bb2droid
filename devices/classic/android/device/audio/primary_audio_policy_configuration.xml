@@ -11,7 +11,10 @@
   Bluetooth module.
 
   - Speaker and the built-in (handset) microphone only. No earpiece, headset, Bluetooth SCO or
-    telephony device: those come later, and the HAL is built without voice calls.
+    telephony device. Images with the voice gate (ro.vendor.q20.audio.voice=true, the dev
+    flavour) get primary_audio_policy_configuration_voice.xml instead, which adds the earpiece;
+    device.mk ("Audio") picks one of the two under the same condition as BoardConfig.mk's
+    voice.prop.
   - One output, the primary one: 16-bit stereo at 48 kHz only. The HAL opens PCM device 0
     (front end MultiMedia1) with two periods of 1920 frames; AudioFlinger resamples everything
     else to 48 kHz (44.1 kHz does not play on this card). No fast, deep-buffer, offload or

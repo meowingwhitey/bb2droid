@@ -1,0 +1,303 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ARM: msm: Q20: modem: read packets longer than the FIFO half
+ in pieces
+
+On the phone the modem answered a QMI request of the
+RIL on DATA5_CNTL with a 1030-byte QMUX message, longer than the
+channel's 1024-byte FIFO half.  q20_mdm_rx() took a packet only once it
+lay whole in the FIFO and treated any header length of a FIFO half or
+more as lost framing, so the control channel stopped until the next
+boot:
+
+  q20: modem: DATA5_CNTL: received a packet header with length 1030
+  q20: modem: DATA5_CNTL: framing lost: the channel is no longer read
+  or written until the next boot
+
+SMD packet mode allows packets longer than the FIFO: the modem writes
+what fits and waits for room, and smd.c's smd_packet_read() reads the
+part that is there, moves the tail and interrupts the modem, which then
+writes the rest.  q20_mdm_rx() now does the same:
+
+- A packet of 1 to Q20_MDM_MAX_PKT (2048) bytes, the longest QMUX
+  message the RIL reads (QMI_MAX_MSG), gets its buffer when its header
+  is read (GFP_ATOMIC, as before).  Each pass copies the part of the
+  payload that is in the FIFO to its offset in the buffer and moves the
+  tail; the packet is queued once complete.
+- A packet of 2049 to 65535 bytes is read in pieces and dropped without
+  a buffer, counted in the new "long" column of /proc/q20_modem, with
+  one rate-limited line that names the channel and the length.  The
+  channel keeps running.
+- Only a length of 0 or above 65535 still stops the channel as lost
+  framing.
+- After any read (a header, part of a packet or whole packets) the
+  modem is interrupted unless its fBLOCKREADINTR is set.  Before, only
+  a whole packet did that, which would have left a modem that waits for
+  room in a full FIFO waiting for good.
+- Stale (adoption), unread (no opener, no memory) and overflow keep
+  their meaning.  The buffer of a packet being received is freed with
+  the queue at an open and at the last close, so its rest is read and
+  dropped (unread) and never reaches the next opener.
+
+The ring indices are still read once per pass and checked, every FIFO
+read is shorter than the FIFO half and lies inside it, and no copy goes
+past the packet's buffer (offset plus piece at most its length).  The
+send side, the allow-list and the per-file client IDs are unchanged.
+---
+ arch/arm/mach-msm/board-q20-modem.c | 154 +++++++++++++++++++---------
+ 1 file changed, 107 insertions(+), 47 deletions(-)
+
+diff --git a/arch/arm/mach-msm/board-q20-modem.c b/arch/arm/mach-msm/board-q20-modem.c
+index 1cce4f3..c532ee1 100644
+--- a/arch/arm/mach-msm/board-q20-modem.c
++++ b/arch/arm/mach-msm/board-q20-modem.c
+@@ -72,13 +72,22 @@
+  * A device file: one write() sends one QMUX message (at most the FIFO half
+  * minus the 20-byte SMD packet header: 1003 bytes for BB10's 1024-byte
+  * halves); one read() returns one message from the modem (EMSGSIZE if the
+- * buffer is shorter; the message stays queued).  poll() gives POLLIN, and
++ * buffer is shorter; the message stays queued).  A packet from the modem
++ * may be longer than a FIFO half (SMD packet mode allows it, and the
++ * modem's QMUX answers can be): as in smd.c's packet read, the part of it
++ * that is in the FIFO is read, the modem's tail moved and the modem
++ * interrupted (unless it blocks read interrupts), so it can write the rest.
++ * A packet of up to Q20_MDM_MAX_PKT (2048) bytes, the longest QMUX message
++ * the RIL reads, is collected that way and queued once complete; a longer
++ * one, up to 65535 bytes, is read and dropped (counted as long, one
++ * rate-limited line).  The part of a packet received before the last close
++ * is dropped, not given to the next opener.  poll() gives POLLIN, and
+  * POLLOUT when 256 bytes fit.  One opener per device (EBUSY).  If the modem
+- * leaves the OPENED state, or a received header makes no sense, the channel
+- * is stopped until the next boot (ENETRESET, POLLERR).  At a panic or a
+- * restart the interrupt is disabled and nothing more is written; the
+- * channels stay OPENED as BB10 left them and BB10's next boot starts the
+- * modem afresh.
++ * leaves the OPENED state, or a received header gives a length of 0 or
++ * above 65535, the channel is stopped until the next boot (ENETRESET,
++ * POLLERR).  At a panic or a restart the interrupt is disabled and nothing
++ * more is written; the channels stay OPENED as BB10 left them and BB10's
++ * next boot starts the modem afresh.
+  *
+  * /proc/q20_modem (root, read only): the SMSM words of the applications and
+  * the modem, and per channel its SMEM state and our counters.
+@@ -126,6 +135,8 @@
+ #define Q20_MDM_Q_PKTS		64				/* queued for a reader, oldest dropped beyond */
+ #define Q20_MDM_POLLOUT		256
+ #define Q20_MDM_CIDS		32				/* client IDs one file may hold */
++#define Q20_MDM_MAX_PKT		2048				/* longest packet queued for a reader (the RIL's QMI_MAX_MSG) */
++#define Q20_MDM_LONG_MAX	65535				/* longest packet read and dropped; beyond: framing lost */
+ 
+ #define Q20_QMI_CTL	0x00
+ #define Q20_QMI_WDS	0x01
+@@ -182,7 +193,8 @@ static struct q20_mdm_ch {
+ 	u8 __iomem *tx_fifo;		/* our half of the FIFO item */
+ 	u8 __iomem *rx_fifo;		/* the modem's half */
+ 	u32 fifo_size;			/* bytes per half, a power of two */
+-	u32 rx_left, rx_len;		/* the received packet whose header was read */
++	u32 rx_left, rx_len;		/* the packet whose header was read: bytes still to read, its length */
++	struct q20_mdm_pkt *rx_pkt;	/* its buffer, filled as it arrives; NULL: read and dropped */
+ 	bool rx_stale_part;		/* its header was read while adopting: drop it too */
+ 	spinlock_t rx_lock;		/* reading: rx_*, the queue, the modem's tail and flags */
+ 	spinlock_t tx_lock;		/* writing: our head and fHEAD */
+@@ -193,7 +205,7 @@ static struct q20_mdm_ch {
+ 	const char *why;		/* why it is broken */
+ 	u8 own_svc[Q20_MDM_CIDS], own_cid[Q20_MDM_CIDS];	/* client IDs the open file obtained */
+ 	unsigned own_n;
+-	unsigned long opens, tx_pkts, rx_pkts, rx_stale, rx_unread, rx_overflow, refused, tx_full;
++	unsigned long opens, tx_pkts, rx_pkts, rx_stale, rx_unread, rx_overflow, rx_long, refused, tx_full;
+ 	unsigned long cids_got, cids_released, syncs;
+ } q20_mdm_ch[Q20_MDM_NCH];
+ 
+@@ -441,6 +453,7 @@ static void q20_mdm_stop(struct q20_mdm_ch *ch, const char *why)
+ 	wake_up_interruptible(&ch->wq);
+ }
+ 
++/* rx_lock held: the queue and the buffer of a packet being received (its rest is then read and dropped). */
+ static void q20_mdm_q_flush(struct q20_mdm_ch *ch)
+ {
+ 	struct q20_mdm_pkt *p, *t;
+@@ -450,6 +463,8 @@ static void q20_mdm_q_flush(struct q20_mdm_ch *ch)
+ 		kfree(p);
+ 	}
+ 	ch->q_n = 0;
++	kfree(ch->rx_pkt);
++	ch->rx_pkt = NULL;
+ }
+ 
+ /* ---- receiving (rx_lock held, interrupts off) ---------------------------------- */
+@@ -508,11 +523,72 @@ static void q20_mdm_rx_cid(struct q20_mdm_ch *ch, const u8 *b, u32 n)
+ 	ch->cids_got++;
+ }
+ 
+-/* Read every complete packet; drop = read and discard (adoption).  Returns the number read. */
++/*
++ * A header of len bytes (1-Q20_MDM_LONG_MAX) was read.  A packet the reader gets has its
++ * buffer from here on (GFP_ATOMIC; none: counted unread); a stale or long one has none and is
++ * read and dropped.
++ */
++static void q20_mdm_rx_start(struct q20_mdm_ch *ch, u32 len, bool drop)
++{
++	ch->rx_left = ch->rx_len = len;
++	ch->rx_stale_part = drop;
++	if (drop)
++		return;
++	if (len > Q20_MDM_MAX_PKT) {
++		pr_info_ratelimited("%s: a %u-byte packet from the modem, longer than the %d bytes a reader gets: read and dropped\n",
++				    ch->name, len, Q20_MDM_MAX_PKT);
++		return;
++	}
++	if (!ch->open)
++		return;
++	ch->rx_pkt = kmalloc(sizeof(*ch->rx_pkt) + len, GFP_ATOMIC);
++	if (ch->rx_pkt)
++		ch->rx_pkt->len = len;
++}
++
++/* The last byte of the packet was read: queue it for the reader, or count why not. */
++static void q20_mdm_rx_done(struct q20_mdm_ch *ch, bool drop)
++{
++	struct q20_mdm_pkt *p = ch->rx_pkt;
++
++	ch->rx_pkt = NULL;
++	if (drop || ch->rx_stale_part) {
++		ch->rx_stale_part = false;
++		ch->rx_stale++;
++		return;
++	}
++	if (ch->rx_len > Q20_MDM_MAX_PKT) {
++		ch->rx_long++;
++		return;
++	}
++	if (!p) {
++		ch->rx_unread++;	/* nobody had the device open (or no memory, or closed since) */
++		return;
++	}
++	q20_mdm_rx_cid(ch, p->data, p->len);
++	if (ch->q_n >= Q20_MDM_Q_PKTS) {
++		struct q20_mdm_pkt *old = list_first_entry(&ch->q, struct q20_mdm_pkt, list);
++
++		list_del(&old->list);
++		kfree(old);
++		ch->q_n--;
++		ch->rx_overflow++;
++	}
++	list_add_tail(&p->list, &ch->q);
++	ch->q_n++;
++	ch->rx_pkts++;
++}
++
++/*
++ * Read what the modem's half holds; drop = read and discard (adoption).  Returns the number of
++ * packets completed.  A packet may be longer than the FIFO half: as smd.c's smd_packet_read(),
++ * the part that is there is read (into the packet's buffer at its offset, or dropped), the tail
++ * moves, and the modem is interrupted below so that it can write the rest.
++ */
+ static int q20_mdm_rx(struct q20_mdm_ch *ch, bool drop)
+ {
+-	struct q20_mdm_pkt *p;
+ 	u32 hdr[Q20_MDM_HDR / 4];
++	bool took = false;
+ 	int n = 0;
+ 
+ 	if (ch->broken || q20mdm.stopped)
+@@ -530,7 +606,7 @@ static int q20_mdm_rx(struct q20_mdm_ch *ch, bool drop)
+ 		q20_mdm_wrflag(&ch->sh->ch1.fSTATE, 0);
+ 
+ 	for (;;) {
+-		u32 head, tail, avail;
++		u32 head, tail, avail, k;
+ 
+ 		if (q20_mdm_rx_idx(ch, &head, &tail)) {
+ 			q20_mdm_stop(ch, "an index lies outside the FIFO");
+@@ -541,48 +617,32 @@ static int q20_mdm_rx(struct q20_mdm_ch *ch, bool drop)
+ 			if (avail < sizeof(hdr))
+ 				break;
+ 			tail = q20_mdm_rx_take(ch, tail, hdr, sizeof(hdr));
++			took = true;
+ 			avail -= sizeof(hdr);
+-			if (!hdr[0] || hdr[0] >= ch->fifo_size) {
++			if (!hdr[0] || hdr[0] > Q20_MDM_LONG_MAX) {
+ 				pr_err("%s: received a packet header with length %u\n", ch->name, hdr[0]);
+ 				q20_mdm_stop(ch, "framing lost");
+ 				break;
+ 			}
+-			ch->rx_left = ch->rx_len = hdr[0];
+-			ch->rx_stale_part = drop;
++			q20_mdm_rx_start(ch, hdr[0], drop);
+ 		}
+-		/* Whole packets only, as smd_pkt.c reads them (the length fits a FIFO half). */
+-		if (avail < ch->rx_left)
++		/* The part of the packet that is in the FIFO (avail < fifo_size, k <= rx_left). */
++		k = min(avail, ch->rx_left);
++		if (!k)
+ 			break;
+-		p = NULL;
+-		if (!drop && !ch->rx_stale_part && ch->open)
+-			p = kmalloc(sizeof(*p) + ch->rx_len, GFP_ATOMIC);
+-		q20_mdm_rx_take(ch, tail, p ? p->data : NULL, ch->rx_left);
+-		ch->rx_left = 0;
++		q20_mdm_rx_take(ch, tail, ch->rx_pkt ? ch->rx_pkt->data + (ch->rx_len - ch->rx_left) : NULL, k);
++		took = true;
++		ch->rx_left -= k;
++		if (ch->rx_left)
++			break;		/* the rest once the modem has written it (its interrupt) */
++		q20_mdm_rx_done(ch, drop);
+ 		n++;
+-		if (drop || ch->rx_stale_part) {
+-			ch->rx_stale_part = false;
+-			ch->rx_stale++;
+-			continue;
+-		}
+-		if (!p) {
+-			ch->rx_unread++;	/* nobody has the device open (or no memory) */
+-			continue;
+-		}
+-		p->len = ch->rx_len;
+-		q20_mdm_rx_cid(ch, p->data, p->len);
+-		if (ch->q_n >= Q20_MDM_Q_PKTS) {
+-			struct q20_mdm_pkt *old = list_first_entry(&ch->q, struct q20_mdm_pkt, list);
+-
+-			list_del(&old->list);
+-			kfree(old);
+-			ch->q_n--;
+-			ch->rx_overflow++;
+-		}
+-		list_add_tail(&p->list, &ch->q);
+-		ch->q_n++;
+-		ch->rx_pkts++;
+ 	}
+-	if (n && !q20_mdm_rdflag(&ch->sh->ch1.fBLOCKREADINTR))
++	/*
++	 * smd_packet_read(): after any read, whole packet or part, interrupt the modem unless it
++	 * blocks read interrupts; a modem waiting for room in a full FIFO then writes on.
++	 */
++	if (took && !q20_mdm_rdflag(&ch->sh->ch1.fBLOCKREADINTR))
+ 		q20_mdm_kick();
+ 	if (n && !drop)
+ 		wake_up_interruptible(&ch->rq);
+@@ -1008,7 +1068,7 @@ static int q20_mdm_proc_show(struct seq_file *m, void *v)
+ 	if (q20mdm.smsm && q20mdm.smsm_n > SMSM_MODEM_STATE)
+ 		seq_printf(m, "smsm: apps 0x%08x modem 0x%08x (read only)\n",
+ 			   __raw_readl(q20mdm.smsm + SMSM_APPS_STATE), __raw_readl(q20mdm.smsm + SMSM_MODEM_STATE));
+-	seq_puts(m, "dev        channel      cid  fifo apps     modem    to_modem from_modem us      opens tx    rx    stale unread overflow refused full clients(held/got/released) syncs\n");
++	seq_puts(m, "dev        channel      cid  fifo apps     modem    to_modem from_modem us      opens tx    rx    stale unread overflow long refused full clients(held/got/released) syncs\n");
+ 	for (i = 0; i < Q20_MDM_NCH; i++) {
+ 		struct q20_mdm_ch *ch = &q20_mdm_ch[i];
+ 		struct q20_mdm_shared __iomem *s = ch->sh;
+@@ -1017,13 +1077,13 @@ static int q20_mdm_proc_show(struct seq_file *m, void *v)
+ 			seq_printf(m, "smdcntl%-3d %-12s not in the channel table, or not a usable packet channel\n", i, q20_mdm_names[i]);
+ 			continue;
+ 		}
+-		seq_printf(m, "smdcntl%-3d %-12s %-4u %-4u %-8s %-8s %-8u %-10u %-7s %-5lu %-5lu %-5lu %-5lu %-6lu %-8lu %-7lu %-4lu %u/%lu/%lu %lu%s%s\n",
++		seq_printf(m, "smdcntl%-3d %-12s %-4u %-4u %-8s %-8s %-8u %-10u %-7s %-5lu %-5lu %-5lu %-5lu %-6lu %-8lu %-4lu %-7lu %-4lu %u/%lu/%lu %lu%s%s\n",
+ 			   i, ch->name, ch->cid, ch->fifo_size,
+ 			   q20_mdm_ss(q20_mdm_rd(&s->ch0.state)), q20_mdm_ss(q20_mdm_rd(&s->ch1.state)),
+ 			   (q20_mdm_rd(&s->ch0.head) - q20_mdm_rd(&s->ch0.tail)) & (ch->fifo_size - 1),
+ 			   (q20_mdm_rd(&s->ch1.head) - q20_mdm_rd(&s->ch1.tail)) & (ch->fifo_size - 1),
+ 			   ch->broken ? "broken" : ch->open ? "open" : ch->adopted ? "adopted" : "-",
+-			   ch->opens, ch->tx_pkts, ch->rx_pkts, ch->rx_stale, ch->rx_unread, ch->rx_overflow,
++			   ch->opens, ch->tx_pkts, ch->rx_pkts, ch->rx_stale, ch->rx_unread, ch->rx_overflow, ch->rx_long,
+ 			   ch->refused, ch->tx_full, ch->own_n, ch->cids_got, ch->cids_released, ch->syncs,
+ 			   ch->why ? ": " : "", ch->why ? ch->why : "");
+ 	}

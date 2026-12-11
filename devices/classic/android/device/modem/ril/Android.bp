@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright The bb2droid Authors
+// BlackBerry Classic (Q20) — libq20-ril: the vendor RIL library rild loads (vendor.rild.libpath). It
+// speaks QMI to the modem on the kernel's /dev/smdcntl0 and answers libril's RIL_REQUEST_* (RIL_VERSION
+// 12, IRadio 1.1). See q20-ril.c for what it does and never does. Built only when telephony.mk is
+// included (Q20_WITH_TELEPHONY=true).
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_library_shared {
+    name: "libq20-ril",
+    vendor: true,
+    srcs: [
+        "q20-ril.c",
+        "qmi.c",
+    ],
+    header_libs: ["ril_headers"],
+    shared_libs: ["liblog"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-parameter",
+    ],
+}

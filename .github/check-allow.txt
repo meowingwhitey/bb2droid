@@ -38,6 +38,9 @@ devices/classic/android/device/bluetooth/audio_policy_configuration_bt.xml no-he
 devices/classic/android/device/overlay/packages/apps/Trebuchet/res/xml/device_profiles.xml no-header 1
 devices/classic/android/device/gralloc/framebuffer.cpp no-header 1
 devices/classic/android/device/gralloc/gr.h no-header 1
+# AOSP's RIL interface headers, copied unchanged for the RIL host test (THIRD-PARTY-NOTICES.md A8).
+devices/classic/android/device/modem/ril/hosttest/include/telephony/*.h no-header 1
+devices/classic/android/device/modem/ril/hosttest/include/telephony/ril.h word:session 22
 devices/classic/android/device/gralloc/gralloc.cpp no-header 1
 devices/classic/android/device/gralloc/gralloc_priv.h no-header 1
 devices/classic/android/device/gralloc/mapper.cpp no-header 1

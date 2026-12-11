@@ -1,0 +1,770 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ARM: msm: Q20: modem: allow-list as used, client IDs per
+ file, /dev/mem kept out
+
+Changes after a review of patches 0116-0119:
+
+- The QMI allow-list is cut to exactly what qmi-query and the RIL send:
+  CTL 0x21-0x23, 0x27; WDS 0x20-0x22, 0x2A, 0x2B, 0x2D, 0x44, 0x49,
+  0x4D; WDA 0x21; DMS 0x20, 0x23, 0x25, 0x2D; NAS 0x20, 0x24; UIM 0x20,
+  0x21, 0x24, 0x2F.  No reset, abort, event or indication registration,
+  data format or binding message any more.
+- The TLVs of a request must fill it exactly, and the messages that
+  change state may carry only the TLVs their callers send: CTL 0x22
+  0x01 (WDS, DMS, NAS, UIM or WDA), CTL 0x23 0x01, WDS 0x20 0x31, 0x14
+  and 0x19 (no autoconnect 0x33, no credentials), WDS 0x21 0x01 (no
+  autoconnect 0x10), WDS 0x4D 0x01.
+- Client IDs belong to the open file that obtained them: the driver
+  reads them from the CTL 0x22 answers; a service message must use one
+  of them, and CTL 0x23 may release only one of them.  At the last
+  close the driver sends CTL 0x23 for each client ID the file still
+  holds.  CTL 0x27 (sync) stays allowed and is logged.
+- Ring indices the modem can write are read once into a local, checked,
+  and only the local is used (receive and send paths).
+- With q20_modem= other than off, /dev/mem refuses shared memory, the
+  APCS IPC page and the A2 BAM (q20_devmem_ok(), called from
+  drivers/char/mem.c's non-strict page_is_allowed() and
+  range_is_allowed() through macros that are 1 without the option), so
+  a /dev/mem tool and the driver never share a channel.
+- rmnet0: the SET private ioctls need CAP_NET_ADMIN (dev_ioctl() passes
+  them unchecked), Ethernet mode is refused while the device is up, the
+  QoS flow ID is 0 (skb->mark is netd's fwmark), and the 1 s watch timer
+  is deferrable.  rmnet0 still starts in Ethernet mode, as
+  msm_rmnet_bam.c.
+
+drivers/char/mem.c, which the release kernel builds, gets an include in
+place of a blank line and a macro in two existing return lines; the
+release kernel (no CONFIG_DEVMEM either) is unchanged.
+---
+ arch/arm/mach-msm/board-q20-bamdmux.c      |  24 +-
+ arch/arm/mach-msm/board-q20-modem.c        | 374 +++++++++++++++++++++++------
+ arch/arm/mach-msm/include/mach/q20_modem.h |  13 +-
+ drivers/char/mem.c                         |   6 +-
+ 4 files changed, 326 insertions(+), 91 deletions(-)
+
+diff --git a/arch/arm/mach-msm/board-q20-bamdmux.c b/arch/arm/mach-msm/board-q20-bamdmux.c
+index ae5aabc..a7699d6 100644
+--- a/arch/arm/mach-msm/board-q20-bamdmux.c
++++ b/arch/arm/mach-msm/board-q20-bamdmux.c
+@@ -52,8 +52,9 @@
+  * rmnet0 follows msm_rmnet_bam.c: Ethernet mode at first (frames are then
+  * dropped both ways: the modem speaks raw IP), RMNET_IOCTL_SET_LLP_IP for
+  * raw IP (ARPHRD_RAWIP, no ARP), RMNET_IOCTL_SET_QOS_ENABLE for the 6-byte
+- * QMI QoS header (version 1, flags 0, flow ID = skb->mark) in front of each
+- * uplink packet; a downlink packet that starts with one (version 1, then an
++ * QMI QoS header (version 1, flags 0, flow ID 0) in front of each uplink
++ * packet; the SET ioctls need CAP_NET_ADMIN, and Ethernet mode is refused
++ * while the device is up; a downlink packet that starts with one (version 1, then an
+  * IP version nibble after 6 bytes) has it removed.  Carrier is on while the
+  * path is attached and channel 0 is not closed by the modem.
+  *
+@@ -91,6 +92,7 @@
+ #include <linux/seq_file.h>
+ #include <linux/ratelimit.h>
+ #include <linux/memblock.h>
++#include <linux/capability.h>
+ #include <asm/mach-types.h>
+ #include <asm/mach/map.h>
+ #include <mach/msm_smsm.h>
+@@ -852,7 +854,9 @@ static noinline int q20_bd_attach(void)
+ 		pr_err("interrupt %d: %d; served by the 1 s timer only\n", Q20_A2_IRQ, rc);
+ 	else
+ 		q20bd.irq_on = true;
+-	setup_timer(&q20bd.watch, q20_bd_watch_fn, 0);
++	init_timer_deferrable(&q20bd.watch);	/* no wake-up of its own while idle */
++	q20bd.watch.function = q20_bd_watch_fn;
++	q20bd.watch.data = 0;
+ 	mod_timer(&q20bd.watch, jiffies + HZ);
+ 	return 0;
+ }
+@@ -928,11 +932,9 @@ static netdev_tx_t q20_bd_xmit(struct sk_buff *skb, struct net_device *dev)
+ 	b = q20_bd_ul_slot();
+ 	q20_bd_hdr(b, Q20_MUX_DATA, Q20_CH, qos + skb->len);
+ 	if (qos) {
+-		u32 flow = skb->mark;
+-
+-		b[Q20_MUX_HDR] = 1;		/* version */
+-		b[Q20_MUX_HDR + 1] = 0;		/* flags */
+-		memcpy(b + Q20_MUX_HDR + 2, &flow, 4);
++		/* version 1, flags 0, flow ID 0 (skb->mark is netd's fwmark here, not a QoS flow) */
++		memset(b + Q20_MUX_HDR, 0, Q20_QOS_HDR);
++		b[Q20_MUX_HDR] = 1;
+ 	}
+ 	skb_copy_bits(skb, 0, b + Q20_MUX_HDR + qos, skb->len);
+ 	q20_bd_ul_post(Q20_MUX_HDR + qos + skb->len);
+@@ -958,8 +960,14 @@ static int q20_bd_ioctl(struct net_device *dev, struct ifreq *ifr, int cmd)
+ {
+ 	int mtu = dev->mtu;
+ 
++	/* dev_ioctl() passes SIOCDEVPRIVATE+n without a capability check: only the GETs are open. */
++	if (cmd != RMNET_IOCTL_GET_LLP && cmd != RMNET_IOCTL_GET_QOS && cmd != RMNET_IOCTL_GET_OPMODE &&
++	    !capable(CAP_NET_ADMIN))
++		return -EPERM;
+ 	switch (cmd) {
+ 	case RMNET_IOCTL_SET_LLP_ETHERNET:
++		if (netif_running(dev))
++			return -EBUSY;		/* ether_setup() would rewrite the flags of a running device */
+ 		if (q20bd.mode & RMNET_MODE_LLP_IP) {
+ 			ether_setup(dev);
+ 			random_ether_addr(dev->dev_addr);
+diff --git a/arch/arm/mach-msm/board-q20-modem.c b/arch/arm/mach-msm/board-q20-modem.c
+index 1df1575..1cce4f3 100644
+--- a/arch/arm/mach-msm/board-q20-modem.c
++++ b/arch/arm/mach-msm/board-q20-modem.c
+@@ -53,13 +53,21 @@
+  * restart.  The modem is never loaded, stopped or restarted from here.
+  *
+  * Every packet written must be one QMUX message from a control point
+- * (interface type 1, sender flags 0) carrying one QMI request, and the
+- * service and message must be in q20_mdm_allowed[]: CTL (version, client
+- * IDs, data format, sync), WDS (start and stop network, status, settings,
+- * profile reads; no profile writes), WDA (data format), DMS, NAS and UIM
+- * queries and indication set-up.  Voice, SMS (WMS), CAT, PBM, LOC, SAR and
+- * every message that changes the operating mode, the network selection,
+- * the SIM (PIN, files, power) or a profile are refused with EPERM.
++ * (interface type 1, sender flags 0) carrying one QMI request whose
++ * (service, message) is in q20_mdm_allowed[]: exactly what qmi-query and
++ * the RIL send (CTL version, get and release client ID, sync; WDS start and
++ * stop network, status, settings and profile reads; WDA data format read;
++ * DMS, NAS and UIM reads).  The messages that change state may carry only
++ * the TLVs their callers send (no autoconnect, no credentials), and a
++ * service message may only use a client ID the same open file obtained
++ * through CTL get client ID (read from the answers); CTL release client ID
++ * only one of those.  Anything else is refused with EPERM.  At the last
++ * close the driver releases the client IDs the file still holds.  CTL sync
++ * is logged.
++ *
++ * With q20_modem= other than off, /dev/mem refuses shared memory, the APCS
++ * IPC page and the A2 BAM (q20_devmem_ok(), called by drivers/char/mem.c),
++ * so a /dev/mem tool and this driver never share a channel.
+  *
+  * A device file: one write() sends one QMUX message (at most the FIFO half
+  * minus the 20-byte SMD packet header: 1003 bytes for BB10's 1024-byte
+@@ -87,6 +95,7 @@
+ #include <linux/spinlock.h>
+ #include <linux/mutex.h>
+ #include <linux/wait.h>
++#include <linux/delay.h>
+ #include <linux/sched.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+@@ -116,6 +125,14 @@
+ #define Q20_MDM_NCH		10
+ #define Q20_MDM_Q_PKTS		64				/* queued for a reader, oldest dropped beyond */
+ #define Q20_MDM_POLLOUT		256
++#define Q20_MDM_CIDS		32				/* client IDs one file may hold */
++
++#define Q20_QMI_CTL	0x00
++#define Q20_QMI_WDS	0x01
++#define Q20_QMI_DMS	0x02
++#define Q20_QMI_NAS	0x03
++#define Q20_QMI_UIM	0x0B
++#define Q20_QMI_WDA	0x1A
+ 
+ int q20_mdm_mode;		/* Q20_MDM_OFF, _CNTL, _DATA */
+ bool q20_mdm_early;		/* q20_modem=dataearly: the A2 BAM taken over at arch_initcall */
+@@ -174,7 +191,10 @@ static struct q20_mdm_ch {
+ 	unsigned q_n;
+ 	wait_queue_head_t rq, wq;
+ 	const char *why;		/* why it is broken */
++	u8 own_svc[Q20_MDM_CIDS], own_cid[Q20_MDM_CIDS];	/* client IDs the open file obtained */
++	unsigned own_n;
+ 	unsigned long opens, tx_pkts, rx_pkts, rx_stale, rx_unread, rx_overflow, refused, tx_full;
++	unsigned long cids_got, cids_released, syncs;
+ } q20_mdm_ch[Q20_MDM_NCH];
+ 
+ static struct {
+@@ -244,45 +264,28 @@ static void q20_mdm_fifo_get(struct q20_mdm_ch *ch, u32 off, void *dst, u32 n)
+ 
+ /* ---- the QMI allow-list -------------------------------------------------------- */
+ 
+-#define Q20_QMI_CTL	0x00
+-#define Q20_QMI_WDS	0x01
+-#define Q20_QMI_DMS	0x02
+-#define Q20_QMI_NAS	0x03
+-#define Q20_QMI_UIM	0x0B
+-#define Q20_QMI_WDA	0x1A
+-
+-/* (service, message) a control point may send; message IDs of the public QMI definitions. */
++/*
++ * (service, message) a control point may send: exactly what qmi-query and the RIL send (their
++ * sources, 2026-12-10), message IDs of the public QMI definitions.  No reset, abort, event or
++ * indication registration, data format or binding message.
++ */
+ static const struct { u8 svc; u16 msg; } q20_mdm_allowed[] = {
+-	/* CTL: set instance ID, version info, get and release a client ID, set data format, sync */
+-	{ Q20_QMI_CTL, 0x0020 }, { Q20_QMI_CTL, 0x0021 }, { Q20_QMI_CTL, 0x0022 }, { Q20_QMI_CTL, 0x0023 },
+-	{ Q20_QMI_CTL, 0x0026 }, { Q20_QMI_CTL, 0x0027 },
+-	/* WDS: reset, event report, abort, indication register, start and stop network, packet service
+-	 * status, channel rates, packet statistics, profile list and settings (read), default settings,
+-	 * current settings, dormancy status, data bearer, current data bearer, default profile number,
+-	 * IP family preference, bind mux data port */
+-	{ Q20_QMI_WDS, 0x0000 }, { Q20_QMI_WDS, 0x0001 }, { Q20_QMI_WDS, 0x0002 }, { Q20_QMI_WDS, 0x0003 },
+-	{ Q20_QMI_WDS, 0x0020 }, { Q20_QMI_WDS, 0x0021 }, { Q20_QMI_WDS, 0x0022 }, { Q20_QMI_WDS, 0x0023 },
+-	{ Q20_QMI_WDS, 0x0024 }, { Q20_QMI_WDS, 0x002A }, { Q20_QMI_WDS, 0x002B }, { Q20_QMI_WDS, 0x002C },
+-	{ Q20_QMI_WDS, 0x002D }, { Q20_QMI_WDS, 0x0030 }, { Q20_QMI_WDS, 0x0037 }, { Q20_QMI_WDS, 0x0044 },
+-	{ Q20_QMI_WDS, 0x0049 }, { Q20_QMI_WDS, 0x004D }, { Q20_QMI_WDS, 0x00A2 },
+-	/* WDA: set and get data format */
+-	{ Q20_QMI_WDA, 0x0020 }, { Q20_QMI_WDA, 0x0021 },
+-	/* DMS: reset, event report, capabilities, manufacturer, model, revision, MSISDN, IDs, power
+-	 * state, PIN status, hardware revision, operating mode (get), time, PRL version, ICCID, IMSI */
+-	{ Q20_QMI_DMS, 0x0000 }, { Q20_QMI_DMS, 0x0001 }, { Q20_QMI_DMS, 0x0020 }, { Q20_QMI_DMS, 0x0021 },
+-	{ Q20_QMI_DMS, 0x0022 }, { Q20_QMI_DMS, 0x0023 }, { Q20_QMI_DMS, 0x0024 }, { Q20_QMI_DMS, 0x0025 },
+-	{ Q20_QMI_DMS, 0x0026 }, { Q20_QMI_DMS, 0x002B }, { Q20_QMI_DMS, 0x002C }, { Q20_QMI_DMS, 0x002D },
+-	{ Q20_QMI_DMS, 0x002F }, { Q20_QMI_DMS, 0x0030 }, { Q20_QMI_DMS, 0x003C }, { Q20_QMI_DMS, 0x0043 },
+-	/* NAS: reset, abort, event report, register indications, signal strength, serving system,
+-	 * home network, preferred networks (read), RF band, system selection preference (get),
+-	 * operator name, cell location, PLMN name, system info, signal info, configure signal info */
+-	{ Q20_QMI_NAS, 0x0000 }, { Q20_QMI_NAS, 0x0001 }, { Q20_QMI_NAS, 0x0002 }, { Q20_QMI_NAS, 0x0003 },
+-	{ Q20_QMI_NAS, 0x0020 }, { Q20_QMI_NAS, 0x0024 }, { Q20_QMI_NAS, 0x0025 }, { Q20_QMI_NAS, 0x0026 },
+-	{ Q20_QMI_NAS, 0x0031 }, { Q20_QMI_NAS, 0x0034 }, { Q20_QMI_NAS, 0x0039 }, { Q20_QMI_NAS, 0x0043 },
+-	{ Q20_QMI_NAS, 0x0044 }, { Q20_QMI_NAS, 0x004D }, { Q20_QMI_NAS, 0x004F }, { Q20_QMI_NAS, 0x0050 },
+-	/* UIM: reset, read transparent, read record, file attributes, register events, card status */
+-	{ Q20_QMI_UIM, 0x0000 }, { Q20_QMI_UIM, 0x0020 }, { Q20_QMI_UIM, 0x0021 }, { Q20_QMI_UIM, 0x0024 },
+-	{ Q20_QMI_UIM, 0x002E }, { Q20_QMI_UIM, 0x002F },
++	/* CTL: version info, get and release a client ID (own IDs only), sync (logged) */
++	{ Q20_QMI_CTL, 0x0021 }, { Q20_QMI_CTL, 0x0022 }, { Q20_QMI_CTL, 0x0023 }, { Q20_QMI_CTL, 0x0027 },
++	/* WDS: start and stop network (no autoconnect TLV), packet service status, profile list and
++	 * settings (read), current settings, current data bearer, default profile number (get), IP
++	 * family preference */
++	{ Q20_QMI_WDS, 0x0020 }, { Q20_QMI_WDS, 0x0021 }, { Q20_QMI_WDS, 0x0022 }, { Q20_QMI_WDS, 0x002A },
++	{ Q20_QMI_WDS, 0x002B }, { Q20_QMI_WDS, 0x002D }, { Q20_QMI_WDS, 0x0044 }, { Q20_QMI_WDS, 0x0049 },
++	{ Q20_QMI_WDS, 0x004D },
++	/* WDA: get data format */
++	{ Q20_QMI_WDA, 0x0021 },
++	/* DMS: capabilities, revision, IDs, operating mode (get) */
++	{ Q20_QMI_DMS, 0x0020 }, { Q20_QMI_DMS, 0x0023 }, { Q20_QMI_DMS, 0x0025 }, { Q20_QMI_DMS, 0x002D },
++	/* NAS: signal strength, serving system */
++	{ Q20_QMI_NAS, 0x0020 }, { Q20_QMI_NAS, 0x0024 },
++	/* UIM: read transparent, read record, file attributes, card status */
++	{ Q20_QMI_UIM, 0x0020 }, { Q20_QMI_UIM, 0x0021 }, { Q20_QMI_UIM, 0x0024 }, { Q20_QMI_UIM, 0x002F },
+ };
+ 
+ static u16 q20_le16(const u8 *p)
+@@ -290,18 +293,72 @@ static u16 q20_le16(const u8 *p)
+ 	return p[0] | (p[1] << 8);
+ }
+ 
++/* The TLV of type t inside b[from..n): its value and length, or NULL. The walk is bounds-checked. */
++static const u8 *q20_mdm_tlv(const u8 *b, size_t from, size_t n, u8 t, u16 *len)
++{
++	while (from + 3 <= n) {
++		u16 l = q20_le16(b + from + 1);
++
++		if (from + 3 + l > n)
++			return NULL;
++		if (b[from] == t) {
++			*len = l;
++			return b + from + 3;
++		}
++		from += 3 + l;
++	}
++	return NULL;
++}
++
++/* Every TLV of b[from..n) has a type in the string ok (the walk was checked by the caller). */
++static bool q20_mdm_tlvs_only(const u8 *b, size_t from, size_t n, const char *ok, size_t nok)
++{
++	for (; from + 3 <= n; from += 3 + q20_le16(b + from + 1))
++		if (!memchr(ok, b[from], nok))
++			return false;
++	return true;
++}
++
++/* Client IDs this file obtained through CTL get client ID (rx_lock held). */
++static int q20_mdm_own_find(struct q20_mdm_ch *ch, u8 svc, u8 cid)
++{
++	unsigned i;
++
++	for (i = 0; i < ch->own_n; i++)
++		if (ch->own_svc[i] == svc && ch->own_cid[i] == cid)
++			return i;
++	return -1;
++}
++
+ /*
+  * One QMUX message from a control point with one QMI request:
+  *   QMUX  if_type 1, length (u16, everything after if_type), flags 0, service, client
+  *   QMI   CTL:   flags 0 (request), transaction u8,  message u16, TLV length u16, TLVs
+  *         other: flags 0 (request), transaction u16, message u16, TLV length u16, TLVs
+- * Returns 0, or -EPERM for a message not in the list, -EPROTO for a malformed one.
++ * The TLVs must fill the message exactly.  (service, message) must be in q20_mdm_allowed[];
++ * a service message must use a client ID this file obtained itself, and so must CTL release
++ * client ID.  The messages that change state carry only the TLVs their callers send:
++ *   CTL 0x22  0x01 service, one of WDS, DMS, NAS, UIM, WDA
++ *   CTL 0x23  0x01 (service, client ID) of this file
++ *   WDS 0x20  0x31 profile index, 0x14 APN, 0x19 IP family (no 0x33 autoconnect, no
++ *             authentication, user name or password)
++ *   WDS 0x21  0x01 packet data handle (no 0x10 autoconnect)
++ *   WDS 0x4D  0x01 IP family
++ * CTL 0x27 (sync: releases every client of the port, BB10's too) is allowed and logged.
++ * Returns 0, -EPERM (not allowed) or -EPROTO (malformed); *rel is set to the index of the
++ * own client ID a release gives back, or -1.
+  */
+-static noinline int q20_mdm_qmi_check(const u8 *b, size_t n, u8 *svc, u16 *msg)
++static noinline int q20_mdm_qmi_check(struct q20_mdm_ch *ch, const u8 *b, size_t n, u8 *svc, u16 *msg,
++				      int *rel)
+ {
+-	size_t hdr;
++	unsigned long flags;
++	const u8 *v;
++	size_t hdr, off;
+ 	unsigned i;
++	u16 l;
++	int rc = 0;
+ 
++	*rel = -1;
+ 	if (n < 12 || b[0] != 0x01 || q20_le16(b + 1) != n - 1 || b[3] != 0x00)
+ 		return -EPROTO;
+ 	*svc = b[4];
+@@ -311,10 +368,36 @@ static noinline int q20_mdm_qmi_check(const u8 *b, size_t n, u8 *svc, u16 *msg)
+ 	*msg = q20_le16(b + hdr - 4);
+ 	if (q20_le16(b + hdr - 2) != n - hdr)
+ 		return -EPROTO;
++	for (off = hdr; off < n; off += 3 + q20_le16(b + off + 1))
++		if (off + 3 > n || off + 3 + q20_le16(b + off + 1) > n)
++			return -EPROTO;
+ 	for (i = 0; i < ARRAY_SIZE(q20_mdm_allowed); i++)
+ 		if (q20_mdm_allowed[i].svc == *svc && q20_mdm_allowed[i].msg == *msg)
+-			return 0;
+-	return -EPERM;
++			break;
++	if (i == ARRAY_SIZE(q20_mdm_allowed))
++		return -EPERM;
++	if (*svc == Q20_QMI_WDS && ((*msg == 0x0020 && !q20_mdm_tlvs_only(b, hdr, n, "\x14\x19\x31", 3)) ||
++				    (*msg == 0x0021 && !q20_mdm_tlvs_only(b, hdr, n, "\x01", 1)) ||
++				    (*msg == 0x004D && !q20_mdm_tlvs_only(b, hdr, n, "\x01", 1))))
++		return -EPERM;		/* e.g. autoconnect (0x33, 0x10): kept by the modem across power cycles */
++	if (*svc == Q20_QMI_CTL && (*msg == 0x0022 || *msg == 0x0023) && !q20_mdm_tlvs_only(b, hdr, n, "\x01", 1))
++		return -EPERM;
++	if (*svc == Q20_QMI_CTL && *msg == 0x0022) {
++		v = q20_mdm_tlv(b, hdr, n, 0x01, &l);
++		if (!v || l != 1 || !memchr("\x01\x02\x03\x0b\x1a", v[0], 5))
++			return -EPERM;
++	}
++	spin_lock_irqsave(&ch->rx_lock, flags);
++	if (*svc != Q20_QMI_CTL) {
++		if (q20_mdm_own_find(ch, *svc, b[5]) < 0)
++			rc = -EPERM;	/* a client ID this file did not get (BB10's, or another file's) */
++	} else if (*msg == 0x0023) {
++		v = q20_mdm_tlv(b, hdr, n, 0x01, &l);
++		if (!v || l != 2 || (*rel = q20_mdm_own_find(ch, v[0], v[1])) < 0)
++			rc = -EPERM;
++	}
++	spin_unlock_irqrestore(&ch->rx_lock, flags);
++	return rc;
+ }
+ 
+ /* ---- state ----------------------------------------------------------------- */
+@@ -371,22 +454,58 @@ static void q20_mdm_q_flush(struct q20_mdm_ch *ch)
+ 
+ /* ---- receiving (rx_lock held, interrupts off) ---------------------------------- */
+ 
+-static u32 q20_mdm_rx_avail(struct q20_mdm_ch *ch)
++/*
++ * The modem's head and the tail of its half, each read once into a local and checked:
++ * every later use is of these copies.  Returns -1 when one lies outside the FIFO.
++ */
++static int q20_mdm_rx_idx(struct q20_mdm_ch *ch, u32 *head, u32 *tail)
+ {
+-	return (q20_mdm_rd(&ch->sh->ch1.head) - q20_mdm_rd(&ch->sh->ch1.tail)) & (ch->fifo_size - 1);
++	u32 h = q20_mdm_rd(&ch->sh->ch1.head), t = q20_mdm_rd(&ch->sh->ch1.tail);
++
++	if (h >= ch->fifo_size || t >= ch->fifo_size)
++		return -1;
++	*head = h;
++	*tail = t;
++	return 0;
+ }
+ 
+-/* Read n available bytes (dst NULL: discard) and advance the modem's tail. */
+-static void q20_mdm_rx_take(struct q20_mdm_ch *ch, void *dst, u32 n)
++/* Read n bytes at the checked tail (dst NULL: discard) and advance the modem's tail.  Returns the new tail. */
++static u32 q20_mdm_rx_take(struct q20_mdm_ch *ch, u32 tail, void *dst, u32 n)
+ {
+-	u32 tail = q20_mdm_rd(&ch->sh->ch1.tail);
++	u32 next = (tail + n) & (ch->fifo_size - 1);
+ 
+ 	if (dst)
+ 		q20_mdm_fifo_get(ch, tail, dst, n);
+ 	rmb();
+-	q20_mdm_wr(&ch->sh->ch1.tail, (tail + n) & (ch->fifo_size - 1));
++	q20_mdm_wr(&ch->sh->ch1.tail, next);
+ 	wmb();
+ 	q20_mdm_wrflag(&ch->sh->ch0.fTAIL, 1);
++	return next;
++}
++
++/* A CTL get client ID answer for the open file: remember the (service, client ID) it got. */
++static void q20_mdm_rx_cid(struct q20_mdm_ch *ch, const u8 *b, u32 n)
++{
++	const u8 *v;
++	u16 l;
++
++	if (n < 12 || b[0] != 0x01 || b[3] != 0x80 || b[4] != Q20_QMI_CTL || (b[6] & 0x03) != 0x01 ||
++	    q20_le16(b + 8) != 0x0022 || q20_le16(b + 10) != n - 12)
++		return;
++	v = q20_mdm_tlv(b, 12, n, 0x02, &l);
++	if (!v || l < 4 || q20_le16(v))
++		return;		/* no result TLV, or a failure */
++	v = q20_mdm_tlv(b, 12, n, 0x01, &l);
++	if (!v || l != 2 || q20_mdm_own_find(ch, v[0], v[1]) >= 0)
++		return;
++	if (ch->own_n >= Q20_MDM_CIDS) {
++		pr_err_ratelimited("%s: more than %d client IDs for one file: not recorded\n", ch->name, Q20_MDM_CIDS);
++		return;
++	}
++	ch->own_svc[ch->own_n] = v[0];
++	ch->own_cid[ch->own_n] = v[1];
++	ch->own_n++;
++	ch->cids_got++;
+ }
+ 
+ /* Read every complete packet; drop = read and discard (adoption).  Returns the number read. */
+@@ -402,10 +521,6 @@ static int q20_mdm_rx(struct q20_mdm_ch *ch, bool drop)
+ 		q20_mdm_stop(ch, "no longer OPENED on both sides (the modem closed it or restarted)");
+ 		return 0;
+ 	}
+-	if (!q20_mdm_idx_ok(ch)) {
+-		q20_mdm_stop(ch, "an index lies outside the FIFO");
+-		return 0;
+-	}
+ 	/* What handle_smd_irq does with the modem's flags of an open channel. */
+ 	if (q20_mdm_rdflag(&ch->sh->ch1.fHEAD))
+ 		q20_mdm_wrflag(&ch->sh->ch1.fHEAD, 0);
+@@ -415,10 +530,18 @@ static int q20_mdm_rx(struct q20_mdm_ch *ch, bool drop)
+ 		q20_mdm_wrflag(&ch->sh->ch1.fSTATE, 0);
+ 
+ 	for (;;) {
++		u32 head, tail, avail;
++
++		if (q20_mdm_rx_idx(ch, &head, &tail)) {
++			q20_mdm_stop(ch, "an index lies outside the FIFO");
++			break;
++		}
++		avail = (head - tail) & (ch->fifo_size - 1);
+ 		if (!ch->rx_left) {
+-			if (q20_mdm_rx_avail(ch) < sizeof(hdr))
++			if (avail < sizeof(hdr))
+ 				break;
+-			q20_mdm_rx_take(ch, hdr, sizeof(hdr));
++			tail = q20_mdm_rx_take(ch, tail, hdr, sizeof(hdr));
++			avail -= sizeof(hdr);
+ 			if (!hdr[0] || hdr[0] >= ch->fifo_size) {
+ 				pr_err("%s: received a packet header with length %u\n", ch->name, hdr[0]);
+ 				q20_mdm_stop(ch, "framing lost");
+@@ -428,12 +551,12 @@ static int q20_mdm_rx(struct q20_mdm_ch *ch, bool drop)
+ 			ch->rx_stale_part = drop;
+ 		}
+ 		/* Whole packets only, as smd_pkt.c reads them (the length fits a FIFO half). */
+-		if (q20_mdm_rx_avail(ch) < ch->rx_left)
++		if (avail < ch->rx_left)
+ 			break;
+ 		p = NULL;
+ 		if (!drop && !ch->rx_stale_part && ch->open)
+ 			p = kmalloc(sizeof(*p) + ch->rx_len, GFP_ATOMIC);
+-		q20_mdm_rx_take(ch, p ? p->data : NULL, ch->rx_left);
++		q20_mdm_rx_take(ch, tail, p ? p->data : NULL, ch->rx_left);
+ 		ch->rx_left = 0;
+ 		n++;
+ 		if (drop || ch->rx_stale_part) {
+@@ -446,6 +569,7 @@ static int q20_mdm_rx(struct q20_mdm_ch *ch, bool drop)
+ 			continue;
+ 		}
+ 		p->len = ch->rx_len;
++		q20_mdm_rx_cid(ch, p->data, p->len);
+ 		if (ch->q_n >= Q20_MDM_Q_PKTS) {
+ 			struct q20_mdm_pkt *old = list_first_entry(&ch->q, struct q20_mdm_pkt, list);
+ 
+@@ -486,10 +610,13 @@ static irqreturn_t q20_mdm_irq(int irq, void *data)
+ 
+ /* ---- sending ------------------------------------------------------------------ */
+ 
++/* Room in our half; 0 when an index lies outside the FIFO (advisory: poll and the wait). */
+ static u32 q20_mdm_tx_room(struct q20_mdm_ch *ch)
+ {
+ 	u32 head = q20_mdm_rd(&ch->sh->ch0.head), tail = q20_mdm_rd(&ch->sh->ch0.tail);
+ 
++	if (head >= ch->fifo_size || tail >= ch->fifo_size)
++		return 0;
+ 	return ch->fifo_size - 1 - ((head - tail) & (ch->fifo_size - 1));
+ }
+ 
+@@ -498,7 +625,8 @@ static int q20_mdm_tx(struct q20_mdm_ch *ch, const void *data, u32 len)
+ {
+ 	u32 hdr[Q20_MDM_HDR / 4] = { len, 0, 0, 0, 0 };
+ 	unsigned long flags;
+-	u32 head;
++	u32 head, tail;
++	bool open;
+ 	int rc = len;
+ 
+ 	spin_lock_irqsave(&ch->tx_lock, flags);
+@@ -506,19 +634,22 @@ static int q20_mdm_tx(struct q20_mdm_ch *ch, const void *data, u32 len)
+ 		rc = -ENETRESET;
+ 		goto out;
+ 	}
+-	if (!q20_mdm_is_open(ch) || !q20_mdm_idx_ok(ch)) {
++	/* Each index read once into a local, checked, and only the local used. */
++	head = q20_mdm_rd(&ch->sh->ch0.head);
++	tail = q20_mdm_rd(&ch->sh->ch0.tail);
++	open = q20_mdm_is_open(ch);
++	if (!open || head >= ch->fifo_size || tail >= ch->fifo_size) {
+ 		spin_unlock_irqrestore(&ch->tx_lock, flags);
+ 		spin_lock_irqsave(&ch->rx_lock, flags);
+-		q20_mdm_stop(ch, q20_mdm_is_open(ch) ? "an index lies outside the FIFO" :
++		q20_mdm_stop(ch, open ? "an index lies outside the FIFO" :
+ 			     "no longer OPENED on both sides (the modem closed it or restarted)");
+ 		spin_unlock_irqrestore(&ch->rx_lock, flags);
+ 		return -ENETRESET;
+ 	}
+-	if (q20_mdm_tx_room(ch) < sizeof(hdr) + len) {
++	if (ch->fifo_size - 1 - ((head - tail) & (ch->fifo_size - 1)) < sizeof(hdr) + len) {
+ 		rc = -EAGAIN;
+ 		goto out;
+ 	}
+-	head = q20_mdm_rd(&ch->sh->ch0.head);
+ 	q20_mdm_fifo_put(ch, head, hdr, sizeof(hdr));
+ 	q20_mdm_fifo_put(ch, (head + sizeof(hdr)) & (ch->fifo_size - 1), data, len);
+ 	wmb();
+@@ -664,6 +795,7 @@ static int q20_mdm_open(struct inode *inode, struct file *f)
+ 	if (!rc) {
+ 		spin_lock_irqsave(&ch->rx_lock, flags);
+ 		q20_mdm_q_flush(ch);		/* what a previous opener left */
++		ch->own_n = 0;			/* this file has obtained no client ID yet */
+ 		ch->open = true;
+ 		spin_unlock_irqrestore(&ch->rx_lock, flags);
+ 		ch->opens++;
+@@ -674,11 +806,53 @@ static int q20_mdm_open(struct inode *inode, struct file *f)
+ 	return rc;
+ }
+ 
++/*
++ * The last close: CTL release client ID (0x23) for every client ID the file obtained and did
++ * not give back, so that a process that dies (rild is stopped with SIGKILL) leaves none
++ * behind in the modem.  Only this file's own IDs; the answers are read and dropped.
++ */
++static void q20_mdm_release_cids(struct q20_mdm_ch *ch)
++{
++	u8 svc[Q20_MDM_CIDS], cid[Q20_MDM_CIDS];
++	unsigned long flags;
++	unsigned i, n, done = 0;
++	int rc = 0, tries;
++
++	spin_lock_irqsave(&ch->rx_lock, flags);
++	n = ch->own_n;
++	memcpy(svc, ch->own_svc, n);
++	memcpy(cid, ch->own_cid, n);
++	ch->own_n = 0;
++	spin_unlock_irqrestore(&ch->rx_lock, flags);
++	for (i = 0; i < n; i++) {
++		/* QMUX: if 1, length 16, flags 0, CTL, client 0; CTL: request, txn, 0x0023, TLVs 5: 0x01 (svc, cid) */
++		u8 pkt[17] = { 0x01, 16, 0, 0x00, Q20_QMI_CTL, 0x00, 0x00, 0xf0 + (i & 0xf), 0x23, 0x00, 5, 0,
++			       0x01, 2, 0, svc[i], cid[i] };
++
++		for (tries = 0; tries < 40; tries++) {
++			rc = q20_mdm_tx(ch, pkt, sizeof(pkt));
++			if (rc != -EAGAIN)
++				break;
++			msleep(5);
++		}
++		if (rc == sizeof(pkt))
++			done++;
++	}
++	ch->cids_released += done;
++	if (n)
++		pr_info("%s: closed with %u client ID(s) still held: %u released (CTL 0x23)%s\n", ch->name, n, done,
++			done < n ? "; the others stay allocated in the modem" : "");
++}
++
+ static int q20_mdm_release(struct inode *inode, struct file *f)
+ {
+ 	struct q20_mdm_ch *ch = f->private_data;
+ 	unsigned long flags;
+ 
++	mutex_lock(&ch->wlock);
++	if (!ch->broken && !q20mdm.stopped)
++		q20_mdm_release_cids(ch);
++	mutex_unlock(&ch->wlock);
+ 	mutex_lock(&q20mdm.lock);
+ 	spin_lock_irqsave(&ch->rx_lock, flags);
+ 	ch->open = false;
+@@ -729,25 +903,27 @@ static ssize_t q20_mdm_write(struct file *f, const char __user *buf, size_t coun
+ {
+ 	struct q20_mdm_ch *ch = f->private_data;
+ 	unsigned long deadline = jiffies + 5 * HZ;
++	unsigned long flags;
+ 	u8 *b, svc = 0;
+ 	u16 msg = 0;
+-	int rc;
++	int rc, rel;
+ 
+ 	if (!count || count > ch->fifo_size - 1 - Q20_MDM_HDR)
+ 		return -EMSGSIZE;
+ 	b = memdup_user(buf, count);
+ 	if (IS_ERR(b))
+ 		return PTR_ERR(b);
+-	rc = q20_mdm_qmi_check(b, count, &svc, &msg);
++	mutex_lock(&ch->wlock);
++	rc = q20_mdm_qmi_check(ch, b, count, &svc, &msg, &rel);
+ 	if (rc) {
+ 		ch->refused++;
+ 		pr_info_ratelimited("%s: refused %s: service 0x%02x message 0x%04x, %zu bytes\n", ch->name,
+-				    rc == -EPERM ? "a message not in the allow-list" : "a packet that is not one QMUX request",
+-				    svc, msg, count);
++				    rc == -EPERM ? "a message, TLV or client ID not allowed" :
++				    "a packet that is not one QMUX request", svc, msg, count);
++		mutex_unlock(&ch->wlock);
+ 		kfree(b);
+ 		return rc;
+ 	}
+-	mutex_lock(&ch->wlock);
+ 	for (;;) {
+ 		rc = q20_mdm_tx(ch, b, count);
+ 		if (rc != -EAGAIN || (f->f_flags & O_NONBLOCK))
+@@ -762,6 +938,21 @@ static ssize_t q20_mdm_write(struct file *f, const char __user *buf, size_t coun
+ 		if (rc < 0)
+ 			break;
+ 	}
++	if (rc == count && svc == Q20_QMI_CTL && (msg == 0x0023 || msg == 0x0027)) {
++		spin_lock_irqsave(&ch->rx_lock, flags);
++		if (msg == 0x0027) {
++			ch->own_n = 0;
++			ch->syncs++;
++		} else if (rel >= 0 && rel < ch->own_n) {
++			ch->own_n--;
++			ch->own_svc[rel] = ch->own_svc[ch->own_n];
++			ch->own_cid[rel] = ch->own_cid[ch->own_n];
++			ch->cids_released++;
++		}
++		spin_unlock_irqrestore(&ch->rx_lock, flags);
++		if (msg == 0x0027)
++			pr_info("%s: CTL sync sent: the modem releases every client ID of this port, BB10's too\n", ch->name);
++	}
+ 	mutex_unlock(&ch->wlock);
+ 	kfree(b);
+ 	return rc;
+@@ -817,7 +1008,7 @@ static int q20_mdm_proc_show(struct seq_file *m, void *v)
+ 	if (q20mdm.smsm && q20mdm.smsm_n > SMSM_MODEM_STATE)
+ 		seq_printf(m, "smsm: apps 0x%08x modem 0x%08x (read only)\n",
+ 			   __raw_readl(q20mdm.smsm + SMSM_APPS_STATE), __raw_readl(q20mdm.smsm + SMSM_MODEM_STATE));
+-	seq_puts(m, "dev        channel      cid  fifo apps     modem    to_modem from_modem us      opens tx    rx    stale unread overflow refused full\n");
++	seq_puts(m, "dev        channel      cid  fifo apps     modem    to_modem from_modem us      opens tx    rx    stale unread overflow refused full clients(held/got/released) syncs\n");
+ 	for (i = 0; i < Q20_MDM_NCH; i++) {
+ 		struct q20_mdm_ch *ch = &q20_mdm_ch[i];
+ 		struct q20_mdm_shared __iomem *s = ch->sh;
+@@ -826,14 +1017,15 @@ static int q20_mdm_proc_show(struct seq_file *m, void *v)
+ 			seq_printf(m, "smdcntl%-3d %-12s not in the channel table, or not a usable packet channel\n", i, q20_mdm_names[i]);
+ 			continue;
+ 		}
+-		seq_printf(m, "smdcntl%-3d %-12s %-4u %-4u %-8s %-8s %-8u %-10u %-7s %-5lu %-5lu %-5lu %-5lu %-6lu %-8lu %-7lu %lu%s%s\n",
++		seq_printf(m, "smdcntl%-3d %-12s %-4u %-4u %-8s %-8s %-8u %-10u %-7s %-5lu %-5lu %-5lu %-5lu %-6lu %-8lu %-7lu %-4lu %u/%lu/%lu %lu%s%s\n",
+ 			   i, ch->name, ch->cid, ch->fifo_size,
+ 			   q20_mdm_ss(q20_mdm_rd(&s->ch0.state)), q20_mdm_ss(q20_mdm_rd(&s->ch1.state)),
+ 			   (q20_mdm_rd(&s->ch0.head) - q20_mdm_rd(&s->ch0.tail)) & (ch->fifo_size - 1),
+ 			   (q20_mdm_rd(&s->ch1.head) - q20_mdm_rd(&s->ch1.tail)) & (ch->fifo_size - 1),
+ 			   ch->broken ? "broken" : ch->open ? "open" : ch->adopted ? "adopted" : "-",
+ 			   ch->opens, ch->tx_pkts, ch->rx_pkts, ch->rx_stale, ch->rx_unread, ch->rx_overflow,
+-			   ch->refused, ch->tx_full, ch->why ? ": " : "", ch->why ? ch->why : "");
++			   ch->refused, ch->tx_full, ch->own_n, ch->cids_got, ch->cids_released, ch->syncs,
++			   ch->why ? ": " : "", ch->why ? ch->why : "");
+ 	}
+ 	q20_bd_proc_show(m);
+ 	return 0;
+@@ -852,6 +1044,34 @@ static const struct file_operations q20_mdm_proc_fops = {
+ 	.release = single_release,
+ };
+ 
++/* ---- /dev/mem -------------------------------------------------------------------------------- */
++
++#define Q20_SMEM_PHYS		0x80000000		/* MSM8960 shared memory, 2 MiB */
++#define Q20_SMEM_SIZE		0x00200000
++#define Q20_IPC_PAGE		0x02011000		/* APCS GCC: the IPC register at +0x8 */
++#define Q20_A2_BAM_PHYS		0x124C2000		/* the A2 BAM (board-q20-bamdmux.c) */
++#define Q20_A2_BAM_SIZE		0x2000
++
++/*
++ * drivers/char/mem.c (page_is_allowed, range_is_allowed): with q20_modem= other than off,
++ * /dev/mem may not read, write or map shared memory, the APCS IPC page or the A2 BAM.
++ */
++int q20_devmem_ok(unsigned long pfn, unsigned long size)
++{
++	u64 from = (u64)pfn << PAGE_SHIFT, to = from + size;
++
++	if (q20_mdm_mode == Q20_MDM_OFF)
++		return 1;
++	if ((from < Q20_SMEM_PHYS + Q20_SMEM_SIZE && to > Q20_SMEM_PHYS) ||
++	    (from < Q20_IPC_PAGE + PAGE_SIZE && to > Q20_IPC_PAGE) ||
++	    (from < Q20_A2_BAM_PHYS + Q20_A2_BAM_SIZE && to > Q20_A2_BAM_PHYS)) {
++		pr_info_ratelimited("/dev/mem 0x%llx-0x%llx refused to %s: q20_modem owns shared memory, the IPC page and the A2 BAM\n",
++				    from, to - 1, current->comm);
++		return 0;
++	}
++	return 1;
++}
++
+ /* ---- panic and restart: nothing more is written ----------------------------------------- */
+ 
+ static void q20_mdm_quiesce(void)
+diff --git a/arch/arm/mach-msm/include/mach/q20_modem.h b/arch/arm/mach-msm/include/mach/q20_modem.h
+index 945516a..f50bbf4 100644
+--- a/arch/arm/mach-msm/include/mach/q20_modem.h
++++ b/arch/arm/mach-msm/include/mach/q20_modem.h
+@@ -5,9 +5,9 @@
+  * data path (board-q20-modem.c, board-q20-bamdmux.c, CONFIG_Q20_MODEM,
+  * test configuration only).
+  *
+- * Without the option this header holds one empty macro and declares
+- * nothing, so board-q20.c, which the release kernel builds, stays byte for
+- * byte the same.
++ * Without the option this header holds three macros (empty, or 1) and
++ * declares nothing, so board-q20.c and drivers/char/mem.c, which the
++ * release kernel builds, stay byte for byte the same.
+  */
+ #ifndef __ARCH_ARM_MACH_MSM_Q20_MODEM_H
+ #define __ARCH_ARM_MACH_MSM_Q20_MODEM_H
+@@ -29,8 +29,15 @@ void q20_bd_proc_show(struct seq_file *m);	/* /proc/q20_modem */
+ /* board-q20.c, q20_map_io() after the SMEM mapping: QNX's posted downlink buffers reserved, read only. */
+ void q20_a2_map_io(void);
+ #define Q20_A2_MAP_IO()	q20_a2_map_io()
++
++/* drivers/char/mem.c: /dev/mem keeps out of shared memory, the IPC page and the A2 BAM. */
++int q20_devmem_ok(unsigned long pfn, unsigned long size);
++#define Q20_DEVMEM_PAGE_OK(pfn)		q20_devmem_ok(pfn, PAGE_SIZE)
++#define Q20_DEVMEM_RANGE_OK(pfn, size)	q20_devmem_ok(pfn, size)
+ #else
+ #define Q20_A2_MAP_IO()	do { } while (0)
++#define Q20_DEVMEM_PAGE_OK(pfn)		1
++#define Q20_DEVMEM_RANGE_OK(pfn, size)	1
+ #endif
+ 
+ #endif
+diff --git a/drivers/char/mem.c b/drivers/char/mem.c
+index c47dabf..60f1662 100644
+--- a/drivers/char/mem.c
++++ b/drivers/char/mem.c
+@@ -27,7 +27,7 @@
+ #include <linux/splice.h>
+ #include <linux/pfn.h>
+ #include <linux/export.h>
+-
++#include <mach/q20_modem.h>
+ #include <asm/uaccess.h>
+ #include <asm/io.h>
+ 
+@@ -84,11 +84,11 @@ static inline int range_is_allowed(unsigned long pfn, unsigned long size)
+ #else
+ static inline int page_is_allowed(unsigned long pfn)
+ {
+-	return 1;
++	return Q20_DEVMEM_PAGE_OK(pfn);
+ }
+ static inline int range_is_allowed(unsigned long pfn, unsigned long size)
+ {
+-	return 1;
++	return Q20_DEVMEM_RANGE_OK(pfn, size);
+ }
+ #endif
+ #endif

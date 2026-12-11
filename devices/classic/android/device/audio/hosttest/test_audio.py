@@ -9,29 +9,40 @@ q20-classic-snd-controls.txt (made from `audio-tone ctl list` on a phone, see --
   mixer_paths.xml   every control name exists on the card; every enumerated value is one of the
                     control's items; every integer is inside the control's range and a boolean is 0 or
                     1; every value is given for every channel of the control (no id= attribute);
-                    the top-level values switch everything off (first item, 0, lowest gain) and cover
-                    every control a path uses; a gain may be raised only in a path and only up to its
-                    cap (RX5 Digital Volume 84 = 0 dB, LINEOUT2/4 Volume 8, the value BB10 leaves;
-                    DEC3/DEC4 Volume 104 = +20 dB, ADC3/ADC4 Volume 2, BB10's handset value);
-                    only the paths "speaker", "deep-buffer-playback", "handset-mic" and
-                    "audio-record" exist, with the settings that played and recorded on the phone;
-                    the two capture paths name transmit-side controls only and the playback paths
-                    none; nothing feeds a microphone to an output (no receive mixer into a transmit
-                    port, no IIR or ANC, no digital microphone); no voice, Bluetooth, FM or other DSP
-                    port control appears.
+                    the top-level values switch everything off (first item, 0, lowest gain; EAR PA
+                    Gain at POS_2_DB, the lower of its two) and cover every control a path uses; a
+                    gain may be raised only in a path and only up to its cap (RX5 Digital Volume 84
+                    = 0 dB, LINEOUT2/4 Volume 8, the value BB10 leaves; RX1 Digital Volume 84;
+                    DEC3/DEC4 Volume 104 = +20 dB, ADC3/ADC4 Volume 2, BB10's handset value); EAR PA
+                    Gain is never POS_6_DB; only the paths "speaker", "deep-buffer-playback",
+                    "handset-mic", "audio-record", "handset" (earpiece) and "voice-call" exist, with
+                    the settings that played and recorded on the phone (the earpiece's and the
+                    voice call's are not tested on a phone yet); the two capture paths name
+                    transmit-side controls only and the playback paths none; "voice-call" names the
+                    two voice mixer controls of the audio DSP and nothing else, and no other path
+                    names them; nothing feeds a microphone to an output (no receive mixer into a
+                    transmit port, no IIR or ANC, no digital microphone); no Bluetooth, FM or other
+                    DSP port control appears.
   audio_platform_info.xml
                     only the primary output's use case may open a PCM device for playback and only the
-                    primary input's use case (audio-record) for capture, both device 0; an alias names
-                    a codec output device and a playback path, or a mono codec input device and a
-                    capture path.
+                    primary input's use case (audio-record) for capture, both device 0, and the voice
+                    call both directions of device 3 (CS-Voice); an alias names a codec output device
+                    and a playback device path, or a mono codec input device and a capture device
+                    path.
   primary_audio_policy_configuration.xml
                     the primary module offers the speaker and the built-in microphone only: one
                     48 kHz stereo 16-bit output and one 48 kHz mono 16-bit input, no flags on the
                     input.
-  device.mk, BoardConfig.mk, android/patches
+  primary_audio_policy_configuration_voice.xml
+                    the same module plus the earpiece (attached device, device port, connection from
+                    the primary output) and nothing else; for images with the voice gate.
+  device.mk, BoardConfig.mk, audio/voice.prop, android/patches
                     the dev flavour builds the CAF HAL and installs the three files, standard builds
-                    the stub; the voice-call switch is set, no feature switch or low-latency primary
-                    output is, and the patch that provides the switch is in the series.
+                    the stub; the build switch that leaves voice out is not set, no feature switch
+                    or low-latency primary output is; the run-time voice property is set by
+                    voice.prop for the dev flavour only, and device.mk installs the policy with the
+                    earpiece under exactly the same condition (the plain one otherwise); both patches
+                    that provide the switches are in the series, in order.
 
 Every check is also run against altered copies, which it must refuse.
 
@@ -54,13 +65,22 @@ CONTROLS = os.path.join(HERE, 'q20-classic-snd-controls.txt')
 MIXER_PATHS = os.path.join(AUDIO, 'mixer_paths.xml')
 PLATFORM_INFO = os.path.join(AUDIO, 'audio_platform_info.xml')
 POLICY = os.path.join(AUDIO, 'primary_audio_policy_configuration.xml')
+VOICE_POLICY = os.path.join(AUDIO, 'primary_audio_policy_configuration_voice.xml')
+# The condition of the voice gate, the same in BoardConfig.mk (audio/voice.prop) and device.mk (the policy with the
+# earpiece).
+VOICE_GATE = 'ifeq ($(or $(BB2DROID_FLAVOUR),dev),dev)'
 PATCH = 'hardware_qcom-caf_msm8960_audio-q20-voice-call-switch.patch'
+PROPERTY_PATCH = 'hardware_qcom-caf_msm8960_audio-q20-voice-call-property.patch'
+VOLUME_PATCH = 'hardware_qcom-caf_msm8960_audio-q20-voice-call-codec-volume.patch'
+VOICE_PROP = os.path.join(AUDIO, 'voice.prop')
 
 # The highest value a path may set; every other gain stays at its lowest. Microphone gains: decimator
 # (digital) at most +20 dB, ADC (analog) at most BB10's handset value, for now. DEC4/ADC3 are the second
 # microphone's, which has no path yet.
-GAIN_CAPS = {'RX5 Digital Volume': 84, 'LINEOUT2 Volume': 8, 'LINEOUT4 Volume': 8,
+GAIN_CAPS = {'RX5 Digital Volume': 84, 'LINEOUT2 Volume': 8, 'LINEOUT4 Volume': 8, 'RX1 Digital Volume': 84,
              'DEC3 Volume': 104, 'DEC4 Volume': 104, 'ADC3 Volume': 2, 'ADC4 Volume': 2}
+# The earpiece amplifier's gain is an enumeration whose first item is the higher one: it stays at the lower.
+EAR_PA, EAR_PA_VALUE = 'EAR PA Gain', 'POS_2_DB'
 GAIN = re.compile(r'(Volume|Gain)$')
 # The paths, and the settings that played tones and recorded on the phone (gains are checked against the
 # caps; the gains a path must set are in PATH_GAINS).
@@ -69,13 +89,23 @@ PATHS = {
     'speaker': {'RX5 MIX1 INP1': 'RX1', 'RX6 DSM MUX': 'DSM_INV'},
     'audio-record': {'MultiMedia1 Mixer SLIM_0_TX': '1'},
     'handset-mic': {'SLIM_0_TX Channels': 'One', 'DEC3 MUX': 'ADC4', 'SLIM TX7 MUX': 'DEC3'},
+    # The earpiece and the voice call (kernel patches 0125-0128), used in calls on the phone.
+    'handset': {'RX1 MIX1 INP1': 'RX1', 'DAC1 Switch': '1', EAR_PA: EAR_PA_VALUE},
+    'voice-call': {'SLIM_0_RX_Voice Mixer CSVoice': '1', 'Voice_Tx Mixer SLIM_0_TX_Voice': '1'},
 }
 PATH_GAINS = {
     'speaker': ('RX5 Digital Volume', 'LINEOUT2 Volume', 'LINEOUT4 Volume'),
     'handset-mic': ('ADC4 Volume', 'DEC3 Volume'),
+    'handset': ('RX1 Digital Volume',),
 }
 # Capture paths name transmit-side controls only; playback paths name none of them.
 CAPTURE_PATHS = ('audio-record', 'handset-mic')
+# The voice call's use case connects both directions; it names the voice mixer controls only.
+VOICE_PATH = 'voice-call'
+VOICE_CONTROLS = ('SLIM_0_RX_Voice Mixer CSVoice', 'Voice_Tx Mixer SLIM_0_TX_Voice')
+# The device paths an alias may name.
+OUTPUT_DEVICE_PATHS = ('speaker', 'handset')
+INPUT_DEVICE_PATHS = ('handset-mic',)
 TX_SIDE = re.compile(r'^(SLIM TX\d+ MUX|DEC\d+ (MUX|Volume)|ADC\d Volume|SLIM_0_TX Channels|MultiMedia1 Mixer SLIM_0_TX)$')
 # Settings that would feed a microphone to an output, or use inputs this board does not have.
 LOOPBACK_NAMES = re.compile(r'^(IIR\d|ANC\d)')
@@ -99,14 +129,15 @@ USE_CASES = (
     'USECASE_INCALL_MUSIC_UPLINK USECASE_INCALL_MUSIC_UPLINK2 USECASE_AUDIO_SPKR_CALIB_RX '
     'USECASE_AUDIO_SPKR_CALIB_TX USECASE_AUDIO_PLAYBACK_AFE_PROXY USECASE_AUDIO_RECORD_AFE_PROXY').split()
 # The use cases that may open PCM device 0: the primary output (playback) and the primary input (capture).
-PCM_OPENERS = {('USECASE_AUDIO_PLAYBACK_DEEP_BUFFER', 'out'): 0, ('USECASE_AUDIO_RECORD', 'in'): 0}
+PCM_OPENERS = {('USECASE_AUDIO_PLAYBACK_DEEP_BUFFER', 'out'): 0, ('USECASE_AUDIO_RECORD', 'in'): 0,
+               ('USECASE_VOICE_CALL', 'out'): 3, ('USECASE_VOICE_CALL', 'in'): 3}
 # Codec devices the HAL can pick, as the alias table may name them: outputs onto a playback path, mono
 # inputs onto a capture path. Two-channel and dual-microphone inputs get no alias.
-OUTPUT_DEVICES = ('SND_DEVICE_OUT_HANDSET', 'SND_DEVICE_OUT_SPEAKER_REVERSE', 'SND_DEVICE_OUT_HEADPHONES',
-                  'SND_DEVICE_OUT_SPEAKER_AND_HEADPHONES')
+OUTPUT_DEVICES = ('SND_DEVICE_OUT_VOICE_HANDSET', 'SND_DEVICE_OUT_VOICE_SPEAKER', 'SND_DEVICE_OUT_SPEAKER_REVERSE',
+                  'SND_DEVICE_OUT_HEADPHONES', 'SND_DEVICE_OUT_SPEAKER_AND_HEADPHONES')
 INPUT_DEVICES = ('SND_DEVICE_IN_SPEAKER_MIC', 'SND_DEVICE_IN_SPEAKER_MIC_AEC', 'SND_DEVICE_IN_SPEAKER_MIC_NS',
-                 'SND_DEVICE_IN_SPEAKER_MIC_AEC_NS', 'SND_DEVICE_IN_VOICE_REC_MIC', 'SND_DEVICE_IN_VOICE_REC_MIC_NS',
-                 'SND_DEVICE_IN_CAMCORDER_MIC')
+                 'SND_DEVICE_IN_SPEAKER_MIC_AEC_NS', 'SND_DEVICE_IN_VOICE_SPEAKER_MIC', 'SND_DEVICE_IN_VOICE_REC_MIC',
+                 'SND_DEVICE_IN_VOICE_REC_MIC_NS', 'SND_DEVICE_IN_CAMCORDER_MIC')
 
 
 class Refused(Exception):
@@ -212,7 +243,7 @@ def check_mixer_paths(root, controls):
             raise Refused('%s: the card has no control %r' % (where, name))
         control = controls[name]
         value = control.check(element.get('value'))
-        if name not in DSP_CONTROLS and DSP_SIDE.search(name):
+        if name not in DSP_CONTROLS + VOICE_CONTROLS and DSP_SIDE.search(name):
             raise Refused('%s: %r is a control of the audio DSP or of voice, not of the speaker or the '
                           'microphone' % (where, name))
         return name, value
@@ -237,8 +268,9 @@ def check_mixer_paths(root, controls):
 
     for name, value in defaults.items():
         control = controls[name]
-        if value != control.off():
-            raise Refused('top level: %r = %r; everything starts off (%r)' % (name, value, control.off()))
+        off = EAR_PA_VALUE if name == EAR_PA else control.off()
+        if value != off:
+            raise Refused('top level: %r = %r; everything starts off (%r)' % (name, value, off))
     for name, control in controls.items():
         if control.kind == 'INTEGER' and GAIN.search(name) and name in defaults and defaults[name] != control.low:
             raise Refused('top level: gain %r is not at its lowest' % name)
@@ -249,9 +281,14 @@ def check_mixer_paths(root, controls):
         for name, value in settings.items():
             if name not in defaults:
                 raise Refused('path %r sets %r, which has no top-level value to return to' % (path, name))
-            if (path in CAPTURE_PATHS) != bool(TX_SIDE.match(name)):
+            if (path == VOICE_PATH) != (name in VOICE_CONTROLS):
+                raise Refused('path %r sets %r: the voice mixer controls belong to the %r path, which names '
+                              'nothing else' % (path, name, VOICE_PATH))
+            if path != VOICE_PATH and (path in CAPTURE_PATHS) != bool(TX_SIDE.match(name)):
                 raise Refused('path %r sets %r: capture paths name transmit-side controls only, playback paths '
                               'none' % (path, name))
+            if name == EAR_PA and value != EAR_PA_VALUE:
+                raise Refused('path %r sets %r to %r: the earpiece amplifier stays at %r' % (path, name, value, EAR_PA_VALUE))
             if LOOPBACK_NAMES.match(name):
                 raise Refused('path %r sets %r: no IIR filter or ANC (a path from a microphone to an output)'
                               % (path, name))
@@ -302,9 +339,9 @@ def check_platform_info(root, path_names):
         for kind in ('in', 'out'):
             want = PCM_OPENERS.get((name, kind), -1)
             if ids.get((name, kind)) != want:
-                raise Refused('%s %s has PCM id %s; only the primary output (playback) and the primary input '
-                              '(capture) open PCM device 0, every other use case must be -1'
-                              % (name, kind, ids.get((name, kind))))
+                raise Refused('%s %s has PCM id %s, not %s: only the primary output (playback) and the primary '
+                              'input (capture) open PCM device 0 and the voice call device 3 (CS-Voice), every '
+                              'other use case must be -1' % (name, kind, ids.get((name, kind)), want))
     named = set()
     for device in root.iter('device'):
         if list(device.attrib) != ['name', 'alias']:
@@ -314,11 +351,13 @@ def check_platform_info(root, path_names):
             raise Refused('alias for %r given twice' % name)
         named.add(name)
         if name in OUTPUT_DEVICES:
-            if alias not in path_names or alias in CAPTURE_PATHS:
-                raise Refused('alias %r of output device %r is not a playback path of mixer_paths.xml' % (alias, name))
+            if alias not in path_names or alias not in OUTPUT_DEVICE_PATHS:
+                raise Refused('alias %r of output device %r is not a playback device path of mixer_paths.xml %s'
+                              % (alias, name, OUTPUT_DEVICE_PATHS))
         elif name in INPUT_DEVICES:
-            if alias not in path_names or alias not in CAPTURE_PATHS:
-                raise Refused('alias %r of input device %r is not a capture path of mixer_paths.xml' % (alias, name))
+            if alias not in path_names or alias not in INPUT_DEVICE_PATHS:
+                raise Refused('alias %r of input device %r is not a capture device path of mixer_paths.xml %s'
+                              % (alias, name, INPUT_DEVICE_PATHS))
         else:
             raise Refused('alias for %r: only the codec output devices %s and the mono input devices %s'
                           % (name, OUTPUT_DEVICES, INPUT_DEVICES))
@@ -326,16 +365,23 @@ def check_platform_info(root, path_names):
 
 # ---------------------------------------------------------------- primary_audio_policy_configuration.xml
 
-def check_policy(root):
+EARPIECE_PORT = ('Earpiece', 'AUDIO_DEVICE_OUT_EARPIECE', 'sink')
+EARPIECE_LINK = ('mix', 'Earpiece', 'primary output')
+
+
+def check_policy(root, voice=False):
+    """The plain module (speaker and built-in microphone), or with voice=True the same plus the earpiece."""
     if root.tag != 'module' or root.get('name') != 'primary' or root.get('halVersion') != '2.0':
         raise Refused('not the primary module with halVersion 2.0: %s %s' % (root.tag, dict(root.attrib)))
     attached = [item.text for item in root.iter('item')]
-    if attached != ['Speaker', 'Built-In Mic'] or root.findtext('defaultOutputDevice') != 'Speaker':
-        raise Refused('attached devices %s; the speaker and the built-in microphone only, and the speaker is '
-                      'the default' % attached)
+    want = (['Earpiece'] if voice else []) + ['Speaker', 'Built-In Mic']
+    if attached != want or root.findtext('defaultOutputDevice') != 'Speaker':
+        raise Refused('attached devices %s; %s only, and the speaker is the default' % (attached, want))
     ports = [(port.get('tagName'), port.get('type'), port.get('role')) for port in root.iter('devicePort')]
-    if ports != [('Speaker', 'AUDIO_DEVICE_OUT_SPEAKER', 'sink'), ('Built-In Mic', 'AUDIO_DEVICE_IN_BUILTIN_MIC', 'source')]:
-        raise Refused('device ports %s; the speaker and the built-in microphone only' % ports)
+    want = ([EARPIECE_PORT] if voice else []) + [('Speaker', 'AUDIO_DEVICE_OUT_SPEAKER', 'sink'),
+                                                 ('Built-In Mic', 'AUDIO_DEVICE_IN_BUILTIN_MIC', 'source')]
+    if ports != want:
+        raise Refused('device ports %s; %s only' % (ports, want))
     mixes = list(root.iter('mixPort'))
     if [(mix.get('name'), mix.get('role'), mix.get('flags')) for mix in mixes] != [
             ('primary output', 'source', 'AUDIO_OUTPUT_FLAG_PRIMARY'), ('primary input', 'sink', None)]:
@@ -349,8 +395,26 @@ def check_policy(root):
                         'channelMasks': 'AUDIO_CHANNEL_IN_MONO'}]:
         raise Refused('input profiles %s; 16-bit mono at 48 kHz only (what recorded on the phone)' % profiles[1])
     links = [(link.get('type'), link.get('sink'), link.get('sources')) for link in root.iter('route')]
-    if links != [('mix', 'Speaker', 'primary output'), ('mix', 'primary input', 'Built-In Mic')]:
+    want = ([EARPIECE_LINK] if voice else []) + [('mix', 'Speaker', 'primary output'), ('mix', 'primary input', 'Built-In Mic')]
+    if links != want:
         raise Refused('connections %s' % links)
+
+
+def structure(root):
+    """Every element of a module with its attributes and text, comments left out, in document order."""
+    return [(element.tag, sorted(element.attrib.items()), (element.text or '').strip()) for element in root.iter()]
+
+
+def check_policy_pair(plain, voice):
+    """The voice module is the plain one plus the three elements of the earpiece, nothing else."""
+    check_policy(plain)
+    check_policy(voice, voice=True)
+    extra = {('item', (), 'Earpiece'),
+             ('devicePort', (('role', 'sink'), ('tagName', 'Earpiece'), ('type', 'AUDIO_DEVICE_OUT_EARPIECE')), ''),
+             ('route', (('sink', 'Earpiece'), ('sources', 'primary output'), ('type', 'mix')), '')}
+    rest = [(tag, attrib, txt) for tag, attrib, txt in structure(voice) if (tag, tuple(attrib), txt) not in extra]
+    if rest != structure(plain):
+        raise Refused('the voice policy differs from the plain one in more than the earpiece')
 
 
 def parse(path):
@@ -434,6 +498,10 @@ class MixerPaths(unittest.TestCase):
         mic = paths['handset-mic']
         self.assertEqual(mic['ADC4 Volume'], 2)
         self.assertTrue(84 <= mic['DEC3 Volume'] <= 104, mic['DEC3 Volume'])
+        earpiece = paths['handset']
+        self.assertEqual(earpiece[EAR_PA], EAR_PA_VALUE)
+        self.assertLessEqual(earpiece['RX1 Digital Volume'], 84)
+        self.assertEqual(sorted(paths['voice-call']), sorted(VOICE_CONTROLS))
 
     def test_unknown_control(self):
         self.refused('<ctl name="RX5 MIX1 INP1" value="RX1" />', '<ctl name="RX5 MIX1 INP 1" value="RX1" />')
@@ -512,6 +580,26 @@ class MixerPaths(unittest.TestCase):
         self.refused('<ctl name="DEC3 MUX" value="ADC4" />',
                      '<ctl name="DEC3 MUX" value="ADC4" />\n        <ctl name="DEC4 MUX" value="DMIC4" />')
 
+    def test_earpiece(self):
+        # The louder value of the earpiece amplifier, in the path or at the top level; a gain above the cap; a
+        # missing gain.
+        self.refused('        <ctl name="EAR PA Gain" value="POS_2_DB" />\n        <ctl name="RX1 Digital Volume"',
+                     '        <ctl name="EAR PA Gain" value="POS_6_DB" />\n        <ctl name="RX1 Digital Volume"')
+        self.refused('    <ctl name="EAR PA Gain" value="POS_2_DB" />\n\n', '    <ctl name="EAR PA Gain" value="POS_6_DB" />\n\n')
+        self.refused('<ctl name="RX1 Digital Volume" value="64" />', '<ctl name="RX1 Digital Volume" value="85" />')
+        self.refused('        <ctl name="RX1 Digital Volume" value="64" />\n', '')
+        self.refused('<ctl name="RX1 MIX1 INP1" value="RX1" />', '<ctl name="RX1 MIX1 INP1" value="RX2" />')
+
+    def test_voice_call_path(self):
+        # The voice mixer controls only in the voice-call path, both of them, and nothing else there.
+        self.refused('        <ctl name="Voice_Tx Mixer SLIM_0_TX_Voice" value="1" />\n', '')
+        self.refused('<ctl name="Voice_Tx Mixer SLIM_0_TX_Voice" value="1" />',
+                     '<ctl name="Voice_Tx Mixer SLIM_0_TX_Voice" value="1" />\n        <ctl name="DAC1 Switch" value="1" />')
+        self.refused('<ctl name="RX1 Digital Volume" value="64" />',
+                     '<ctl name="RX1 Digital Volume" value="64" />\n        <ctl name="SLIM_0_RX_Voice Mixer CSVoice" value="1" />')
+        self.refused('<ctl name="SLIM_0_RX_Voice Mixer CSVoice" value="0" />', '<ctl name="SLIM_0_RX_Voice Mixer CSVoice" value="1" />')
+        self.refused('<ctl name="SLIM_0_RX_Voice Mixer CSVoice" value="1" />', '<ctl name="SLIM_0_RX_Voice Mixer Voip" value="1" />')
+
     def test_voice_and_dsp_controls(self):
         for name, value in (('Voice Stub Tx Mixer SLIM_1_TX', '1'), ('SLIMBUS_0_RX_Voice Mixer CSVoice', '1'),
                             ('INTERNAL_BT_SCO_RX Audio Mixer MultiMedia1', '1'), ('LPA RX Volume', '0')):
@@ -524,7 +612,9 @@ class MixerPaths(unittest.TestCase):
                          '<ctl name="DEC3 Volume" value="94" />\n        <ctl name="%s" value="%s" />' % (name, value))
 
     def test_extra_or_missing_path(self):
-        self.refused('</mixer>', '<path name="voice-call"><ctl name="DAC1 Switch" value="0" /></path>\n</mixer>')
+        self.refused('</mixer>', '<path name="voice2-call"><ctl name="DAC1 Switch" value="0" /></path>\n</mixer>')
+        self.refused('<path name="voice-call">', '<path name="voice2-call">')
+        self.refused('<path name="handset">', '<path name="voice-handset">')
         self.refused('<path name="deep-buffer-playback">', '<path name="low-latency-playback">')
         self.refused('</mixer>', '<path name="echo-reference"><ctl name="DAC1 Switch" value="0" /></path>\n</mixer>')
         self.refused('<path name="handset-mic">', '<path name="speaker-mic">')
@@ -549,8 +639,12 @@ class PlatformInfo(unittest.TestCase):
         check_platform_info(parse(PLATFORM_INFO), self.paths)
 
     def test_other_use_case_opens_a_device(self):
-        self.refused('<usecase name="USECASE_VOICE_CALL" type="out" id="-1" />',
+        self.refused('<usecase name="USECASE_VOICE_CALL" type="out" id="3" />',
                      '<usecase name="USECASE_VOICE_CALL" type="out" id="2" />')
+        self.refused('<usecase name="USECASE_VOICE_CALL" type="in" id="3" />',
+                     '<usecase name="USECASE_VOICE_CALL" type="in" id="-1" />')
+        for name in ('USECASE_VOICE2_CALL', 'USECASE_VOLTE_CALL', 'USECASE_INCALL_MUSIC_UPLINK'):
+            self.refused('<usecase name="%s" type="out" id="-1" />' % name, '<usecase name="%s" type="out" id="3" />' % name)
         self.refused('<usecase name="USECASE_AUDIO_PLAYBACK_DEEP_BUFFER" type="out" id="0" />',
                      '<usecase name="USECASE_AUDIO_PLAYBACK_DEEP_BUFFER" type="out" id="15" />')
         for name in ('USECASE_AUDIO_RECORD_LOW_LATENCY', 'USECASE_INCALL_REC_UPLINK', 'USECASE_COMPRESS_VOIP_CALL',
@@ -569,17 +663,19 @@ class PlatformInfo(unittest.TestCase):
         self.refused('        <usecase name="USECASE_AUDIO_RECORD_LOW_LATENCY" type="in" id="-1" />\n', '')
 
     def test_aliases(self):
-        self.refused('<device name="SND_DEVICE_OUT_HANDSET" alias="speaker" />',
-                     '<device name="SND_DEVICE_OUT_HANDSET" alias="handset" />')
-        self.refused('<device name="SND_DEVICE_OUT_HANDSET" alias="speaker" />',
-                     '<device name="SND_DEVICE_OUT_HANDSET" alias="handset-mic" />')
+        for alias in ('handset-mic', 'voice-call', 'deep-buffer-playback', 'voice-handset'):
+            self.refused('<device name="SND_DEVICE_OUT_VOICE_HANDSET" alias="handset" />',
+                         '<device name="SND_DEVICE_OUT_VOICE_HANDSET" alias="%s" />' % alias)
+        self.refused('<device name="SND_DEVICE_IN_VOICE_SPEAKER_MIC" alias="handset-mic" />',
+                     '<device name="SND_DEVICE_IN_VOICE_SPEAKER_MIC" alias="audio-record" />')
         self.refused('<device name="SND_DEVICE_IN_CAMCORDER_MIC" alias="handset-mic" />',
                      '<device name="SND_DEVICE_IN_CAMCORDER_MIC" alias="speaker" />')
         self.refused('<device name="SND_DEVICE_IN_CAMCORDER_MIC" alias="handset-mic" />',
                      '<device name="SND_DEVICE_IN_CAMCORDER_MIC" alias="camcorder-mic" />')
         # Devices with a path of their own, and two-channel or dual-microphone inputs: no alias.
         for name in ('SND_DEVICE_IN_HANDSET_MIC', 'SND_DEVICE_IN_SPEAKER_STEREO_DMIC', 'SND_DEVICE_IN_HANDSET_DMIC',
-                     'SND_DEVICE_IN_VOICE_REC_DMIC_STEREO', 'SND_DEVICE_IN_HEADSET_MIC', 'SND_DEVICE_OUT_SPEAKER'):
+                     'SND_DEVICE_IN_VOICE_REC_DMIC_STEREO', 'SND_DEVICE_IN_HEADSET_MIC', 'SND_DEVICE_OUT_SPEAKER',
+                     'SND_DEVICE_OUT_HANDSET', 'SND_DEVICE_IN_VOICE_DMIC'):
             self.refused('<device name="SND_DEVICE_IN_CAMCORDER_MIC" alias="handset-mic" />',
                          '<device name="SND_DEVICE_IN_CAMCORDER_MIC" alias="handset-mic" />\n'
                          '        <device name="%s" alias="handset-mic" />' % name)
@@ -596,14 +692,27 @@ class Policy(unittest.TestCase):
     def setUp(self):
         with open(POLICY, encoding='utf-8') as source:
             self.source = source.read()
+        with open(VOICE_POLICY, encoding='utf-8') as source:
+            self.voice_source = source.read()
+
+    @staticmethod
+    def module(text):
+        return ET.fromstring(text.split('?>', 1)[1])
 
     def refused(self, old, new):
         self.assertEqual(self.source.count(old), 1, old)
         with self.assertRaises(Refused, msg=new):
-            check_policy(ET.fromstring(self.source.replace(old, new).split('?>', 1)[1]))
+            check_policy(self.module(self.source.replace(old, new)))
 
-    def test_repository_file(self):
+    def voice_refused(self, old, new):
+        self.assertEqual(self.voice_source.count(old), 1, old)
+        with self.assertRaises(Refused, msg=new):
+            check_policy_pair(parse(POLICY), self.module(self.voice_source.replace(old, new)))
+
+    def test_repository_files(self):
         check_policy(parse(POLICY))
+        check_policy(parse(VOICE_POLICY), voice=True)
+        check_policy_pair(parse(POLICY), parse(VOICE_POLICY))
 
     def test_refusals(self):
         self.refused('samplingRates="48000" channelMasks="AUDIO_CHANNEL_OUT_STEREO"',
@@ -613,6 +722,23 @@ class Policy(unittest.TestCase):
         self.refused('    </mixPorts>', '        <mixPort name="second input" role="sink">\n'
                                          '        </mixPort>\n    </mixPorts>')
         self.refused('halVersion="2.0"', 'halVersion="3.0"')
+
+    def test_no_earpiece_without_the_voice_gate(self):
+        # The plain module with the earpiece's elements, all of them or one alone.
+        self.refused('        <item>Speaker</item>\n', '        <item>Earpiece</item>\n        <item>Speaker</item>\n')
+        self.refused('    <devicePorts>\n', '    <devicePorts>\n        <devicePort tagName="Earpiece" '
+                     'type="AUDIO_DEVICE_OUT_EARPIECE" role="sink">\n        </devicePort>\n')
+        self.refused('    <routes>\n', '    <routes>\n        <route type="mix" sink="Earpiece" sources="primary output"/>\n')
+
+    def test_voice_policy_refusals(self):
+        self.voice_refused('        <item>Earpiece</item>\n', '')
+        self.voice_refused('<route type="mix" sink="Earpiece" sources="primary output"/>\n', '')
+        self.voice_refused('type="AUDIO_DEVICE_OUT_EARPIECE"', 'type="AUDIO_DEVICE_OUT_TELEPHONY_TX"')
+        # Anything else that differs from the plain module.
+        self.voice_refused('samplingRates="48000" channelMasks="AUDIO_CHANNEL_OUT_STEREO"',
+                           'samplingRates="44100,48000" channelMasks="AUDIO_CHANNEL_OUT_STEREO"')
+        self.voice_refused('    <routes>\n', '    <routes>\n        <route type="mix" sink="primary input" '
+                           'sources="Built-In Mic"/>\n')
 
     def test_input_refusals(self):
         self.refused('samplingRates="48000" channelMasks="AUDIO_CHANNEL_IN_MONO"',
@@ -631,16 +757,27 @@ class Build(unittest.TestCase):
         device = text(DEVICE, 'device.mk')
         self.assertIn('ifeq ($(BB2DROID_FLAVOUR),dev)\nQ20_AUDIO_HAL ?= caf\nelse\nQ20_AUDIO_HAL ?= stub\nendif\n', device)
         start = device.index('ifeq ($(Q20_AUDIO_HAL),caf)\n')
-        caf = device[start:device.index('\nelse\n', start)]
+        caf = device[start:device.index('\nelse\nPRODUCT_PACKAGES += \\\n    audio.primary.default', start)]
         self.assertIn('audio.primary.msm8960', caf)
-        for name in ('mixer_paths.xml', 'audio_platform_info.xml', 'primary_audio_policy_configuration.xml'):
+        for name in ('mixer_paths.xml', 'audio_platform_info.xml'):
             self.assertIn('$(LOCAL_PATH)/audio/%s:$(TARGET_COPY_OUT_VENDOR)/etc/%s' % (name, name), caf)
+        # The policy: the one with the earpiece only under the voice gate, the plain one otherwise.
+        self.assertIn(VOICE_GATE + '\nQ20_AUDIO_POLICY := primary_audio_policy_configuration_voice.xml\nelse\n'
+                      'Q20_AUDIO_POLICY := primary_audio_policy_configuration.xml\nendif\n', caf)
+        self.assertIn('$(LOCAL_PATH)/audio/$(Q20_AUDIO_POLICY):$(TARGET_COPY_OUT_VENDOR)/etc/'
+                      'primary_audio_policy_configuration.xml', caf)
+        self.assertEqual('\n'.join(code_lines(device)).count('primary_audio_policy_configuration_voice.xml'), 1)
+        self.assertEqual('\n'.join(code_lines(device)).count('Q20_AUDIO_POLICY'), 3)
         self.assertNotIn('audio.primary.default', caf)
         self.assertEqual('\n'.join(code_lines(device)).count('audio.primary.msm8960'), 1)
 
     def test_board_switches(self):
         board = code_lines(text(DEVICE, 'BoardConfig.mk'))
-        self.assertIn('AUDIO_FEATURE_DISABLED_VOICE_CALL := true', board)
+        # Voice is decided at run time (the property), not built out; the property only for the dev flavour.
+        self.assertEqual([line for line in board if 'AUDIO_FEATURE_DISABLED_VOICE_CALL' in line], [])
+        self.assertIn(VOICE_GATE + '\nTARGET_VENDOR_PROP += $(DEVICE_PATH)/audio/voice.prop\nendif', '\n'.join(board))
+        self.assertEqual('\n'.join(board).count('audio/voice.prop'), 1)
+        self.assertEqual(code_lines(text(VOICE_PROP)), ['ro.vendor.q20.audio.voice=true'])
         self.assertEqual([line for line in board if re.match(
             r'\s*(AUDIO_FEATURE_ENABLED_|AUDIO_USE_LL_AS_PRIMARY_OUTPUT|BOARD_USES_LEGACY_ALSA_AUDIO|DOLBY_|'
             r'BOARD_HAVE_\w*CSDCLIENT|USE_CUSTOM_AUDIO_POLICY)', line)], [])
@@ -648,13 +785,41 @@ class Build(unittest.TestCase):
     def test_patch_in_the_series(self):
         series = [line.split('|') for line in code_lines(text(ROOT, 'android', 'patches', 'series.txt'))]
         entries = [[field.strip() for field in line] for line in series if line[1].strip() == 'hardware/qcom-caf/msm8960/audio']
-        self.assertEqual(len(entries), 1)
+        self.assertEqual(len(entries), 3)
         grade, _, action, _, name, subject = entries[0]
         self.assertEqual((grade, action, name), ('required', 'patch', PATCH))
         patch = text(ROOT, 'android', 'patches', PATCH)
         self.assertIn('Subject: [PATCH] %s\n' % subject, patch)
         self.assertIn('+ifeq ($(strip $(AUDIO_FEATURE_DISABLED_VOICE_CALL)),true)\n+    LOCAL_CFLAGS += -DVOICE_CALL_DISABLED\n', patch)
         self.assertEqual(patch.count('+#ifdef VOICE_CALL_DISABLED\n'), 6)
+        self.assertNotIn('Signed-off-by:', patch)
+        # The run-time switch, after it: the same six places refuse unless the property is true, and the
+        # voice PCM gets periods the kernel accepts.
+        grade, _, action, _, name, subject = entries[1]
+        self.assertEqual((grade, action, name), ('required', 'patch', PROPERTY_PATCH))
+        patch = text(ROOT, 'android', 'patches', PROPERTY_PATCH)
+        # The subject line of the patch header, with its folded continuation joined (RFC 5322 folding).
+        header = patch.split('\n\n', 1)[0].replace('\n ', ' ')
+        self.assertIn('Subject: [PATCH] %s\n' % subject, header + '\n')
+        self.assertIn('ro.vendor.q20.audio.voice=true', subject)
+        self.assertIn('+#define VOICE_CALL_PROPERTY "ro.vendor.q20.audio.voice"\n', patch)
+        self.assertEqual(patch.count('property_get_bool(VOICE_CALL_PROPERTY, false)'), 6)
+        self.assertIn('-    .period_size = 160,\n+    .period_size = 1024,\n', patch)
+        self.assertNotIn('Signed-off-by:', patch)
+        # The call volume as the codec's digital gain, after it: the call's earpiece or speaker gain, from the
+        # old fixed earpiece level up to the cap of mixer_paths.xml and never above it, set again after a
+        # device change of a call.
+        grade, _, action, _, name, subject = entries[2]
+        self.assertEqual((grade, action, name), ('required', 'patch', VOLUME_PATCH))
+        patch = text(ROOT, 'android', 'patches', VOLUME_PATCH)
+        self.assertIn('Subject: [PATCH] %s\n' % subject, patch)
+        self.assertIn('+#define Q20_CALL_GAIN_MIN 64\n+#define Q20_CALL_GAIN_MAX 84\n', patch)
+        self.assertLessEqual(84, GAIN_CAPS['RX1 Digital Volume'])
+        self.assertLessEqual(84, GAIN_CAPS['RX5 Digital Volume'])
+        for control in ('RX1 Digital Volume', 'RX5 Digital Volume'):
+            self.assertIn('+        name = "%s";\n' % control, patch)
+        self.assertIn('+    q20_set_call_codec_gain(adev, 100 - volume);\n', patch)
+        self.assertIn('+    if (adev->mode == AUDIO_MODE_IN_CALL)\n+        voice_set_volume(adev, adev->voice.volume);\n', patch)
         self.assertNotIn('Signed-off-by:', patch)
 
 

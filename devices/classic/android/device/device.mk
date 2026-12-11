@@ -370,16 +370,23 @@ endif
 # ---------------------------------------------------------------------------
 # Q20_AUDIO_HAL picks the primary audio HAL:
 # caf  : audio.primary.msm8960, the CAF HAL of hardware/qcom-caf/msm8960/audio (hal/ with the
-#        msm8960 platform), for the kernel's sound card q20-classic-snd. Speaker and handset
-#        microphone (mono), 48 kHz, fixed codec gains; no voice calls, no calibration library.
+#        msm8960 platform), for the kernel's sound card q20-classic-snd. Speaker, earpiece and
+#        handset microphone (mono), 48 kHz, fixed codec gains, no calibration library. Voice of
+#        circuit-switched calls only with ro.vendor.q20.audio.voice=true (audio/voice.prop,
+#        dev flavour; BoardConfig.mk "Audio") and a kernel booted with q20_audio_voice=on.
 #        Files in audio/:
 #          mixer_paths.xml                      codec and DSP settings of the "speaker",
-#                                               "handset-mic" and use-case paths
+#                                               "handset" (earpiece), "handset-mic" and
+#                                               use-case paths ("voice-call" among them)
 #          audio_platform_info.xml              only the primary output and the primary input may
 #                                               open the card
 #          primary_audio_policy_configuration.xml  the policy's primary module (speaker and
 #                                               built-in microphone)
-#        Build switches in BoardConfig.mk ("Audio"); the voice-call switch comes from a patch of
+#          primary_audio_policy_configuration_voice.xml  the same plus the earpiece; installed in
+#                                               its place with the voice gate (below)
+#          voice.prop                           ro.vendor.q20.audio.voice=true, the voice gate (dev
+#                                               only; added by BoardConfig.mk)
+#        Build switches in BoardConfig.mk ("Audio"); the voice-call switches come from patches of
 #        android/patches/series.txt. Host test: audio/hosttest/.
 #        Default of the dev flavour: its boot configuration (devices/classic/boot/development.json,
 #        q20_audio= and q20_audio_amp=) and the test kernel configuration bring up the card; the
@@ -412,10 +419,19 @@ PRODUCT_PACKAGES += \
 ifeq ($(Q20_AUDIO_HAL),caf)
 PRODUCT_PACKAGES += \
     audio.primary.msm8960
+# The earpiece is in the policy only with the voice gate: calls and apps in communication mode then
+# play to it. The condition is the one under which BoardConfig.mk ("Audio") adds audio/voice.prop
+# (ro.vendor.q20.audio.voice=true); keep the two the same (audio/hosttest checks it). Without the
+# gate the policy is the speaker and the built-in microphone only, as before voice existed.
+ifeq ($(or $(BB2DROID_FLAVOUR),dev),dev)
+Q20_AUDIO_POLICY := primary_audio_policy_configuration_voice.xml
+else
+Q20_AUDIO_POLICY := primary_audio_policy_configuration.xml
+endif
 PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/audio/mixer_paths.xml:$(TARGET_COPY_OUT_VENDOR)/etc/mixer_paths.xml \
     $(LOCAL_PATH)/audio/audio_platform_info.xml:$(TARGET_COPY_OUT_VENDOR)/etc/audio_platform_info.xml \
-    $(LOCAL_PATH)/audio/primary_audio_policy_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/primary_audio_policy_configuration.xml
+    $(LOCAL_PATH)/audio/$(Q20_AUDIO_POLICY):$(TARGET_COPY_OUT_VENDOR)/etc/primary_audio_policy_configuration.xml
 else
 PRODUCT_PACKAGES += \
     audio.primary.default
@@ -491,6 +507,43 @@ PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/camera/init.q20.camera.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/init.q20.camera.rc \
     $(LOCAL_PATH)/camera/q20-camera.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/q20-camera.xml \
     $(LOCAL_PATH)/camera/media_profiles_V1_0.xml:$(TARGET_COPY_OUT_VENDOR)/etc/media_profiles_V1_0.xml
+endif
+
+# ---------------------------------------------------------------------------
+# Mobile data (dev): Q20ModemData
+# ---------------------------------------------------------------------------
+# modem/agent/: a platform-signed privileged app (/system/system_ext/priv-app) that registers a
+# NetworkAgent (cellular, INTERNET) for the data call the QMI test program of tools/modem-sim/
+# brings up, from the settings that program writes to /data/local/modem/qmi-data.env; ConnectivityService
+# then sets up the interface's network, DNS and validation. android.permission.NETWORK_FACTORY is a
+# signature permission (granted by the platform key): no privapp-permissions entry is needed (LineageOS
+# enforces that allow-list, ro.control_privapp_permissions=enforce, for signature|privileged permissions
+# only). A persistent app with no timer and no foreground service: it watches the folder with inotify,
+# does nothing while the folder is absent, and shows a notification only while its network is
+# registered. dev only: the file and the program that writes it are test pieces.
+ifeq ($(BB2DROID_FLAVOUR),dev)
+PRODUCT_PACKAGES += \
+    Q20ModemData
+endif
+
+# ---------------------------------------------------------------------------
+# Telephony (Q20_WITH_TELEPHONY=true, from the environment; see lineage_classic.mk and
+# BoardConfig.mk): rild with modem/ril/'s libq20-ril on the kernel's /dev/smdcntl0 (needs the boot word
+# q20_modem=data for mobile data). The RIL configures rmnet0 itself and answers data calls; SMS and
+# call control are on in the dev flavour only (modem/ril/ril-dev.prop). Q20ModemData above is then the
+# fallback: it registers nothing unless the QMI test program writes its settings file.
+# ---------------------------------------------------------------------------
+ifeq ($(Q20_WITH_TELEPHONY),true)
+$(call inherit-product, $(LOCAL_PATH)/modem/ril/telephony.mk)
+endif
+# The dev flavour with telephony: config_voice_capable and config_sms_capable true
+# (overlay-telephony-dev/), put first so that it wins over overlay/ (false). Here, not in telephony.mk:
+# inherit-product puts an inherited file's DEVICE_PACKAGE_OVERLAYS after this file's, where overlay/
+# would win.
+ifeq ($(Q20_WITH_TELEPHONY),true)
+ifeq ($(BB2DROID_FLAVOUR),dev)
+DEVICE_PACKAGE_OVERLAYS := $(LOCAL_PATH)/overlay-telephony-dev $(DEVICE_PACKAGE_OVERLAYS)
+endif
 endif
 
 # ---------------------------------------------------------------------------

@@ -107,9 +107,21 @@ recommended | packages/apps/Trebuchet | patch | (own) | packages_apps_Trebuchet-
 # Audio. The CAF audio HAL (audio.primary.msm8960, hardware/qcom-caf/msm8960/audio) has no
 # switch for its own voice-call code: it starts a voice call when the framework sets the call
 # mode, writes the voice mixer controls (commands for the voice processor of the audio DSP)
-# and loads libcsd-client when ro.baseband is "mdm". The phone has no telephony, and nothing
-# may talk to the modem. The patch adds AUDIO_FEATURE_DISABLED_VOICE_CALL, which BoardConfig.mk
-# sets: voice_start_call() refuses, the CSD client is never loaded and the voice controls are
-# never written. Without the switch the HAL is unchanged. No upstream commit; written for
-# this project. To undo: git -C hardware/qcom-caf/msm8960/audio reset --hard q20-base
+# and loads libcsd-client when ro.baseband is "mdm". The first patch adds the build switch
+# AUDIO_FEATURE_DISABLED_VOICE_CALL: voice_start_call() refuses, the CSD client is never loaded
+# and the voice controls are never written. Without the switch the HAL is unchanged. No
+# upstream commit; written for this project.
 required | hardware/qcom-caf/msm8960/audio | patch | (own) | hardware_qcom-caf_msm8960_audio-q20-voice-call-switch.patch | hal: msm8960: build switch that leaves voice calls out
+# The second patch makes the same refusals a run-time decision: unless the vendor property
+# ro.vendor.q20.audio.voice is "true" (device.mk sets it for the dev flavour only), the voice
+# code does nothing. With it, the HAL starts the voice of a circuit-switched call through the
+# kernel's CS-Voice front end (q20_audio_voice=on). It also asks for 1024-frame periods on the
+# voice PCM, the smallest the msm8960 kernel accepts (160 frames were refused at hw_params).
+# BoardConfig.mk no longer sets the build switch. No upstream commit; written for this project.
+# To undo both: git -C hardware/qcom-caf/msm8960/audio reset --hard q20-base
+required | hardware/qcom-caf/msm8960/audio | patch | (own) | hardware_qcom-caf_msm8960_audio-q20-voice-call-property.patch | hal: msm8960: voice calls only with ro.vendor.q20.audio.voice=true
+# The third patch applies Android's call volume as the codec's digital gain of the earpiece (RX1)
+# or the speaker (RX5), 64..84 (-20 to 0 dB): without ACDB data the DSP refuses the voice volume
+# index, so the call volume never changed. Only with ro.vendor.q20.audio.voice=true. No upstream
+# commit; written for this project.
+required | hardware/qcom-caf/msm8960/audio | patch | (own) | hardware_qcom-caf_msm8960_audio-q20-voice-call-codec-volume.patch | hal: msm8960: call volume as the codec's digital gain

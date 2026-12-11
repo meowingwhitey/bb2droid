@@ -152,7 +152,8 @@ class Definition(unittest.TestCase):
         self.assertEqual((standard['ramdisk'], standard['signing'], standard['build_record']), ('plain', 'own-keys', 'required'))
         self.assertTrue(standard['release_kernel'])
         self.assertEqual(standard['fixed_switches'], {'Q20_AUDIO_HAL': 'stub', 'Q20_CAMERA_HAL': 'none',
-                                                      'Q20_FIRMWARE_IN_IMAGE': 'false'})
+                                                      'Q20_FIRMWARE_IN_IMAGE': 'false',
+                                                      'Q20_WITH_TELEPHONY': 'false'})
         self.assertEqual((dev['ramdisk'], dev['signing']), ('debug', 'any'))
         for name in data['flavours']:
             self.assertTrue(os.path.isfile(os.path.join(ROOT, data['flavours'][name]['boot_config'])), name)
@@ -189,7 +190,8 @@ class Definition(unittest.TestCase):
 
     def test_switches(self):
         data = flavour.load()
-        fixed = {'Q20_AUDIO_HAL': 'stub', 'Q20_CAMERA_HAL': 'none', 'Q20_FIRMWARE_IN_IMAGE': 'false'}
+        fixed = {'Q20_AUDIO_HAL': 'stub', 'Q20_CAMERA_HAL': 'none', 'Q20_FIRMWARE_IN_IMAGE': 'false',
+                 'Q20_WITH_TELEPHONY': 'false'}
         self.assertEqual(flavour.switches(data, 'standard', {}), fixed)
         self.assertEqual(flavour.switches(data, 'standard', {'Q20_FIRMWARE_IN_IMAGE': 'false'}), fixed)
         self.assertEqual(flavour.switches(data, 'standard', {'Q20_AUDIO_HAL': 'stub'}), fixed)
@@ -201,7 +203,11 @@ class Definition(unittest.TestCase):
         # Nor a torch: a standard image carries no camera HAL.
         with self.assertRaises(flavour.Refused):
             flavour.switches(data, 'standard', {'Q20_CAMERA_HAL': 'camera'})
+        # Nor telephony until the maintainer decides: the RIL needs the test kernel's QMUX devices.
+        with self.assertRaises(flavour.Refused):
+            flavour.switches(data, 'standard', {'Q20_WITH_TELEPHONY': 'true'})
         self.assertEqual(flavour.switches(data, 'dev', {'Q20_FIRMWARE_IN_IMAGE': 'true'}), {})
+        self.assertEqual(flavour.switches(data, 'dev', {'Q20_WITH_TELEPHONY': 'true'}), {})
         self.assertEqual(flavour.switches(data, 'dev', {'Q20_AUDIO_HAL': 'caf'}), {})
         self.assertEqual(flavour.switches(data, 'dev', {'Q20_CAMERA_HAL': 'camera'}), {})
         with self.assertRaises(flavour.Refused):
@@ -209,7 +215,8 @@ class Definition(unittest.TestCase):
 
     def test_command_line(self):
         status, output = run([FLAVOUR_PY, 'switches', 'standard'], {'Q20_FIRMWARE_IN_IMAGE': 'false'})
-        self.assertEqual((status, output), (0, 'Q20_AUDIO_HAL=stub\nQ20_CAMERA_HAL=none\nQ20_FIRMWARE_IN_IMAGE=false\n'))
+        self.assertEqual((status, output), (0, 'Q20_AUDIO_HAL=stub\nQ20_CAMERA_HAL=none\nQ20_FIRMWARE_IN_IMAGE=false\n'
+                                               'Q20_WITH_TELEPHONY=false\n'))
         status, output = run([FLAVOUR_PY, 'switches', 'standard'], {'Q20_FIRMWARE_IN_IMAGE': 'true'})
         self.assertEqual(status, 3, output)
         self.assertIn('Q20_FIRMWARE_IN_IMAGE', output)
@@ -219,6 +226,9 @@ class Definition(unittest.TestCase):
         status, output = run([FLAVOUR_PY, 'switches', 'standard'], {'Q20_CAMERA_HAL': 'camera'})
         self.assertEqual(status, 3, output)
         self.assertIn('Q20_CAMERA_HAL', output)
+        status, output = run([FLAVOUR_PY, 'switches', 'standard'], {'Q20_WITH_TELEPHONY': 'true'})
+        self.assertEqual(status, 3, output)
+        self.assertIn('Q20_WITH_TELEPHONY', output)
         self.assertEqual(run([FLAVOUR_PY, 'get', 'dev', 'ramdisk']), (0, 'debug\n'))
         self.assertEqual(run([FLAVOUR_PY, 'names']), (0, 'dev\nstandard\n'))
         self.assertEqual(run([FLAVOUR_PY, 'get', 'dev', 'fixed_switches'])[0], 3)
@@ -1020,6 +1030,60 @@ class DeviceTree(unittest.TestCase):
     def text(self, *path):
         with open(os.path.join(DEVICE, *path), encoding='utf-8') as source:
             return source.read()
+
+    def test_telephony_only_when_asked(self):
+        # Telephony (rild and the QMI RIL) is off unless the environment says Q20_WITH_TELEPHONY=true, and the
+        # standard flavour fixes it off: lineage_classic.mk, device.mk and BoardConfig.mk test the same switch,
+        # and the RIL's files are reached only from inside those tests.
+        data = flavour.load()
+        self.assertEqual(data['flavours']['standard']['fixed_switches']['Q20_WITH_TELEPHONY'], 'false')
+        self.assertNotIn('Q20_WITH_TELEPHONY', data['flavours']['dev']['fixed_switches'])
+        product = self.text('lineage_classic.mk')
+        self.assertIn('Q20_WITH_TELEPHONY ?= false\n', product)
+        before = product.split('ifeq ($(Q20_WITH_TELEPHONY),true)')[0]
+        self.assertFalse([l for l in before.splitlines() if 'telephony' in l and not l.startswith('#')
+                          and 'Q20_WITH_TELEPHONY ?=' not in l])
+        for name, line in (('device.mk', '$(call inherit-product, $(LOCAL_PATH)/modem/ril/telephony.mk)'),
+                           ('BoardConfig.mk', 'include $(DEVICE_PATH)/modem/ril/BoardConfigRil.mk')):
+            text = self.text(name)
+            self.assertIn('ifeq ($(Q20_WITH_TELEPHONY),true)\n%s\nendif\n' % line, text)
+            uses = [l for l in text.splitlines() if 'modem/ril' in l and not l.lstrip().startswith('#')]
+            self.assertEqual(uses, [line], name)
+        for name in os.listdir(DEVICE):
+            if name.endswith('.mk') and name not in ('device.mk', 'BoardConfig.mk'):
+                self.assertNotIn('modem/ril', self.text(name), name)
+
+    def test_ril_sms_and_calls_dev_only(self):
+        # The RIL's SMS and call control switches, config_sms_capable=true and config_voice_capable=true reach the dev
+        # flavour only (and only with telephony, which the standard flavour fixes off); elsewhere all stay off.
+        board = self.text('modem', 'ril', 'BoardConfigRil.mk')
+        self.assertIn('ifeq ($(or $(BB2DROID_FLAVOUR),dev),dev)\nTARGET_VENDOR_PROP += $(DEVICE_PATH)/modem/ril/ril-dev.prop\n'
+                      'endif\n', board)
+        self.assertEqual(board.count('ril-dev.prop'), 2)                       # the comment and the guarded line
+        dev = [l for l in self.text('modem', 'ril', 'ril-dev.prop').splitlines() if l and not l.startswith('#')]
+        self.assertEqual(dev, ['ro.vendor.q20.ril.sms=on', 'ro.vendor.q20.ril.voice=on'])
+        for name in ('ril.prop',):
+            self.assertNotRegex(self.text('modem', 'ril', name), r'(?m)^ro\.vendor\.q20\.ril\.(sms|voice)=')
+        for name in os.listdir(os.path.join(DEVICE, 'flavour')):
+            self.assertNotIn('ro.vendor.q20.ril.', self.text('flavour', name))
+        # Put first by device.mk itself (an inherited makefile's overlays would come after overlay/, which wins).
+        product = self.text('device.mk')
+        self.assertIn('ifeq ($(Q20_WITH_TELEPHONY),true)\nifeq ($(BB2DROID_FLAVOUR),dev)\n'
+                      'DEVICE_PACKAGE_OVERLAYS := $(LOCAL_PATH)/overlay-telephony-dev $(DEVICE_PACKAGE_OVERLAYS)\n'
+                      'endif\nendif\n', product)
+        self.assertEqual(product.count('overlay-telephony-dev $('), 1)
+        self.assertNotIn('DEVICE_PACKAGE_OVERLAYS', self.text('modem', 'ril', 'telephony.mk'))
+        values = {}
+        for top, _, names in os.walk(DEVICE):
+            for name in names:
+                if name.endswith('.xml'):
+                    text = self.text(os.path.relpath(os.path.join(top, name), DEVICE))
+                    for key, value in re.findall(r'<bool name="(config_(?:sms|voice)_capable)">(\w+)</bool>', text):
+                        values[(os.path.relpath(os.path.join(top, name), DEVICE), key)] = value
+        base, dev = ('overlay/frameworks/base/core/res/res/values/config.xml',
+                     'overlay-telephony-dev/frameworks/base/core/res/res/values/config.xml')
+        self.assertEqual(values, {(base, 'config_sms_capable'): 'false', (base, 'config_voice_capable'): 'false',
+                                  (dev, 'config_sms_capable'): 'true', (dev, 'config_voice_capable'): 'true'})
 
     def test_tmpfs_path_everywhere(self):
         self.assertIn('FW_PATCHFILE_LOCATION = "%s/"' % TMPFS, self.text('bluetooth', 'vnd_classic.txt'))

@@ -36,7 +36,8 @@
     <!-- Value for a build without sensors. In a build with sensors, overlay-sensors/ overrides it with true and a brightness curve. -->
     <bool name="config_automatic_brightness_available">false</bool>
 
-    <!-- Voice calls: the phone is Wi-Fi only for now. To become true when telephony is supported. -->
+    <!-- Calls and SMS: off. The dev flavour with telephony turns both on in overlay-telephony-dev/, together with
+         the RIL's switches (modem/ril/ril-dev.prop). -->
     <bool name="config_voice_capable">false</bool>
     <bool name="config_sms_capable">false</bool>
 

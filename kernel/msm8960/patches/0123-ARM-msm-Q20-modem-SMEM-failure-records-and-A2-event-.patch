@@ -1,0 +1,684 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ARM: msm: Q20: modem: SMEM failure records and A2 event
+ times, no OPEN on up, uplink padded as bam_dmux.c
+
+On the phone the modem went into reset within 181 ms of the
+first "up" of rmnet0: SMSM 0x0800882b -> 0x08008843 (0x40 set, 0x8 and
+0x20 cleared), every QMI request timing out after that.  Within about
+1 ms of each other the driver had re-initialised pipes 4 and 5, sent
+OPEN (command 4) for channel 0 and posted the kernel's first IPv6
+packet (an ICMPv6 RS); the stop was seen only at the next uplink packet,
+so none of them can be told from the others.
+
+Diagnostics (read only):
+- The modem's own failure records in SMEM: item 421 (SSR reason, as
+  modem-8960.c log_modem_sfr() shows it), 6 (DIAG error message) and
+  408 (error crash log), read at late_initcall as a baseline and 100 ms
+  and 2 s after a stop, into the log and /proc/q20_modem.  They are
+  read by walking the SMEM table of contents (struct smem_shared,
+  entries from +0xD0), not through smem_get_entry(): after
+  msm_smd_init() (module_init) that takes SFPB hardware mutex 3 and
+  spins with interrupts off, and a stopped modem may hold it.  Nothing
+  in SMEM is written (log_modem_sfr() and smd_diag() write a NUL into
+  the item; this does not).
+- An event ring of the last 128 events with the printk clock in us:
+  takeover steps, rmnet0 up/down, OPEN, each uplink frame (length, IP
+  version byte and protocol, padding), each interrupt (sources, read
+  offsets, pipe status), each downlink frame (length, command,
+  channel), SMSM changes and the stop; in /proc/q20_modem and in the
+  log 100 ms after a stop.
+- A 1 ms sampler of the modem's SMSM word for 10 s after the takeover
+  and after each "up" (hrtimer, reads only), which records each change
+  and stops the path at once instead of at the next packet, interrupt
+  or deferrable 1 s timer.
+- The stop message says which bit it was (0x40 set, 0x2 clear, or both)
+  and gives both SMSM words.
+
+OPEN: BB10 opens its stream once when its network driver attaches and
+sends OPEN (command 4) then or in reply to the modem's OPEN; bam_dmux.c
+never sends OPEN for an open channel (msm_bam_dmux_open()).  The modem
+holds channel 0 open from BB10, so "up" sends no OPEN any more; OPEN
+(command 4) goes only in reply to an OPEN from the modem for channel 0.
+
+Uplink framing, checked against msm_bam_dmux_write(): the header layout
+was the same (struct bam_mux_hdr), but data frames were not padded and
+pad_len was always 0, where bam_dmux.c pads every frame with
+skb_put() to a multiple of 4 bytes and sets pad_len; the first frame on
+the phone was 62 bytes.  Frames are now padded with zeros and pad_len
+set; pkt_len stays the payload (QoS header and IP packet).  Uplink
+descriptors carry EOT only, as sps_transfer_one(..., SPS_IOVEC_FLAG_EOT)
+posts them, instead of INT and EOT (INT raised no interrupt here:
+P_IRQ_EN has EOT and ERR only).
+
+Also: IRQ 241 is disabled once at a stop (it was disabled twice when
+the stop came from the interrupt handler).
+---
+ arch/arm/mach-msm/board-q20-bamdmux.c | 404 ++++++++++++++++++++++++--
+ 1 file changed, 374 insertions(+), 30 deletions(-)
+
+diff --git a/arch/arm/mach-msm/board-q20-bamdmux.c b/arch/arm/mach-msm/board-q20-bamdmux.c
+index a7699d6..cabdbcb 100644
+--- a/arch/arm/mach-msm/board-q20-bamdmux.c
++++ b/arch/arm/mach-msm/board-q20-bamdmux.c
+@@ -45,9 +45,30 @@
+  * taken, nothing goes to the RPM.
+  *
+  * From then on downlink frames are read and dropped (counted) unless rmnet0
+- * is up in raw IP mode, so the A2 never stalls, also after "down".  Each
+- * "up" sends OPEN (command 4) for channel 0, as BB10 does when it opens a
+- * stream; "down" only stops the queue (BB10 never sends CLOSE).
++ * is up in raw IP mode, so the A2 never stalls, also after "down".  "up"
++ * sends no OPEN: BB10 opens its stream once when its network driver
++ * attaches and sends OPEN (command 4) only then or in reply to the modem's
++ * own OPEN, so the modem holds channel 0 open from BB10, and a second OPEN
++ * for an open channel is a transition neither BB10 nor bam_dmux.c makes
++ * (msm_bam_dmux_open() returns early for an open channel).  OPEN (command 4)
++ * is sent only in reply to an OPEN from the modem for channel 0.  "down"
++ * only stops the queue (BB10 never sends CLOSE).
++ *
++ * Uplink frames are framed as bam_dmux.c's msm_bam_dmux_write() frames
++ * them: the 8-byte header (magic, reserved 0, command, pad_len, channel,
++ * pkt_len = QoS header + IP packet), the payload padded with zeros to a
++ * multiple of 4 bytes and pad_len set, one descriptor with EOT only
++ * (sps_transfer_one(..., SPS_IOVEC_FLAG_EOT)).
++ *
++ * Diagnostics, read only: a ring of the last Q20_EV_N events (takeover
++ * steps, OPEN, uplink frames, interrupts, downlink frames, SMSM changes,
++ * the stop) with times in the printk clock, in /proc/q20_modem and in the
++ * log 100 ms after a stop; a 1 ms sampler of the modem's SMSM word for 10 s
++ * after the takeover and after each "up", which stops the path as soon as
++ * 0x2 drops or 0x40 comes; and the modem's own failure records in SMEM
++ * (items 421 SSR reason, 6 DIAG error message, 408 error crash log), read
++ * at boot, 100 ms and 2 s after a stop, without smem_get_entry() and
++ * without writing (q20_bd_smem_text()).
+  *
+  * rmnet0 follows msm_rmnet_bam.c: Ethernet mode at first (frames are then
+  * dropped both ways: the modem speaks raw IP), RMNET_IOCTL_SET_LLP_IP for
+@@ -93,11 +114,19 @@
+ #include <linux/ratelimit.h>
+ #include <linux/memblock.h>
+ #include <linux/capability.h>
++#include <linux/hrtimer.h>
++#include <linux/ktime.h>
++#include <linux/workqueue.h>
++#include <linux/mutex.h>
++#include <linux/sched.h>
++#include <asm/div64.h>
+ #include <asm/mach-types.h>
+ #include <asm/mach/map.h>
++#include <mach/msm_iomap.h>
+ #include <mach/msm_smsm.h>
+ #include <mach/irqs.h>
+ #include <mach/q20_modem.h>
++#include "smd_private.h"	/* struct smem_shared, BASE_ADDR_MASK, SZ_DIAG_ERR_MSG: read only */
+ 
+ #define Q20_A2_PHYS		0x124C2000		/* bam_dmux.c A2_PHYS_BASE */
+ #define Q20_A2_SIZE		0x2000
+@@ -138,8 +167,7 @@
+ #define Q20_RXN			32			/* receive buffers posted */
+ #define Q20_TXN			32			/* uplink buffers in flight */
+ #define Q20_BUF			2048
+-#define Q20_DESC_INT		0x8000
+-#define Q20_DESC_EOT		0x4000
++#define Q20_DESC_EOT		0x4000			/* SPS_IOVEC_FLAG_EOT, as bam_dmux.c posts uplink frames */
+ 
+ #define Q20_MUX_MAGIC		0x33fc
+ #define Q20_MUX_DATA		0
+@@ -238,48 +266,308 @@ static void q20_bd_pipes_off(void)
+ 	wmb();
+ }
+ 
++/* ---- diagnostics, read only --------------------------------------------------------- */
++
++/*
++ * The event ring: the last Q20_EV_N events, each with the printk clock in
++ * microseconds (comparable with the log's time stamps) and three words.
++ *   T takeover starts      a: pipe 5 read offset  b: pipe 5 write offset  c: modem SMSM
++ *   P pipes 4/5 off        a: P_CTRL 4  b: P_CTRL 5  c: pipe 5 read offset
++ *   5 / 4 pipe set up      a: P_CTRL  b: P_IRQ_STTS  c: BAM IRQ_STTS
++ *   N / n rmnet0 up / down a: mode  b: closed by the modem  c: modem SMSM
++ *   O OPEN sent            a: uplink write offset  b: channel  c: modem SMSM
++ *   U uplink frame         a: bytes with header and padding  b: first IP byte  c: IP protocol | pad << 8
++ *   I interrupt            a: EE 0 sources  b: pipe 4 read offset | P_IRQ_STTS << 16  c: pipe 5 the same
++ *   i interrupt, stopped   a: modem SMSM (the BAM is not read)
++ *   D downlink frame       a: bytes  b: command | channel << 8 | pad << 16  c: pkt_len
++ *   S modem SMSM changed   a: old  b: new  c: applications SMSM
++ *   X stop                 a: modem SMSM  b: applications SMSM  c: uplink frames sent
++ */
++#define Q20_EV_N	128				/* a power of two */
++static struct q20_bd_ev {
++	u64 us;
++	u32 a, b, c;
++	char ev;
++} q20_ev[Q20_EV_N];
++static unsigned long q20_ev_n;				/* events recorded since boot */
++static u64 q20_ev_t0;					/* the takeover's start, us */
++
++static u64 q20_bd_now_us(void)
++{
++	u64 t = local_clock();
++
++	do_div(t, 1000);
++	return t;
++}
++
++/* lock held (process context with interrupts off, or the interrupt handlers) */
++static void q20_bd_ev(char ev, u32 a, u32 b, u32 c)
++{
++	struct q20_bd_ev *e = &q20_ev[q20_ev_n & (Q20_EV_N - 1)];
++
++	e->us = q20_bd_now_us();
++	e->ev = ev;
++	e->a = a;
++	e->b = b;
++	e->c = c;
++	q20_ev_n++;
++}
++
++/* Seconds and microseconds of a printk clock value in us. */
++static void q20_bd_split_us(u64 us, unsigned long *s, unsigned long *u)
++{
++	*u = do_div(us, 1000000);
++	*s = (unsigned long)us;
++}
++
++/*
++ * The modem's own failure records in SMEM (msm_smsm.h): item, bytes shown,
++ * name.  modem-8960.c log_modem_sfr() shows 80 characters of item 421, and
++ * smd.c smd_diag() items 6 and 408.
++ */
++static const struct {
++	u16 id, max;
++	const char *name;
++} q20_bd_smem_items[] = {
++	{ SMEM_SSR_REASON_MSS0, 80, "SSR reason" },
++	{ SMEM_DIAG_ERR_MESSAGE, SZ_DIAG_ERR_MSG - 1, "DIAG error message" },
++	{ SMEM_ERR_CRASH_LOG, 200, "error crash log" },
++};
++#define Q20_SMEM_ITEMS	3
++#define Q20_SMEM_LINE	256
++enum { Q20_SNAP_BOOT, Q20_SNAP_STOP, Q20_SNAP_LATE, Q20_SNAP_N };
++static const char *const q20_snap_words[Q20_SNAP_N] = { "at boot", "100 ms after the stop", "2 s after the stop" };
++static char q20_snap[Q20_SNAP_N][Q20_SMEM_ITEMS][Q20_SMEM_LINE];
++static bool q20_snap_done[Q20_SNAP_N];
++static DEFINE_MUTEX(q20_snap_lock);
++
++/*
++ * One SMEM item as text, read without smem_get_entry(): once msm_smd_init()
++ * (module_init) has run, that takes SFPB hardware mutex 3 (smd.c
++ * SMEM_SPINLOCK_SMEM_ALLOC) and spins with interrupts off, and a modem that
++ * stopped while holding it would hang this processor.  The table of
++ * contents (smd_private.h struct smem_shared: four proc_comm entries, 32
++ * version words, heap_info, then {allocated, offset, size, reserved} per
++ * item from offset 0xD0) is read directly; an allocated entry never
++ * changes.  Nothing in SMEM is written: log_modem_sfr() and smd_diag()
++ * write a terminating NUL into the item, this terminates its own copy.
++ */
++static noinline void q20_bd_smem_text(unsigned id, unsigned max, char *out, size_t len)
++{
++	struct smem_shared *sh = (struct smem_shared *)MSM_SHARED_RAM_BASE;
++	const void __iomem *e = (const void __iomem *)&sh->heap_toc[id];
++	const u8 __iomem *p;
++	char txt[Q20_SMEM_LINE - 48];
++	u32 alloc, off, size, aux, n, i;
++
++	alloc = __raw_readl(e);
++	rmb();
++	off = __raw_readl(e + 4);
++	size = __raw_readl(e + 8);
++	aux = __raw_readl(e + 12);
++	if (!alloc) {
++		snprintf(out, len, "not allocated");
++		return;
++	}
++	if ((aux & BASE_ADDR_MASK) || off >= MSM_SHARED_RAM_SIZE || size > MSM_SHARED_RAM_SIZE - off) {
++		snprintf(out, len, "not read: offset 0x%x, %u bytes, reserved word 0x%x", off, size, aux);
++		return;
++	}
++	p = (const u8 __iomem *)MSM_SHARED_RAM_BASE + off;
++	n = min_t(u32, min_t(u32, size, max), sizeof(txt) - 1);
++	for (i = 0; i < n; i++) {
++		u8 ch = __raw_readb(p + i);
++
++		if (!ch)
++			break;
++		txt[i] = (ch >= 0x20 && ch < 0x7f && ch != '"') ? ch : '.';
++	}
++	txt[i] = '\0';
++	snprintf(out, len, "\"%s\" (%u bytes at SMEM +0x%x)", txt, size, off);
++}
++
++/* Process context: the three records into snapshot s, and into the log. */
++static void q20_bd_snap(int s)
++{
++	unsigned i;
++
++	mutex_lock(&q20_snap_lock);
++	for (i = 0; i < Q20_SMEM_ITEMS; i++) {
++		q20_bd_smem_text(q20_bd_smem_items[i].id, q20_bd_smem_items[i].max, q20_snap[s][i], Q20_SMEM_LINE);
++		if (s == Q20_SNAP_BOOT)
++			pr_info("modem record %s, SMEM item %u (%s): %s\n", q20_snap_words[s],
++				q20_bd_smem_items[i].id, q20_bd_smem_items[i].name, q20_snap[s][i]);
++		else
++			pr_err("modem record %s, SMEM item %u (%s): %s\n", q20_snap_words[s],
++			       q20_bd_smem_items[i].id, q20_bd_smem_items[i].name, q20_snap[s][i]);
++	}
++	q20_snap_done[s] = true;
++	mutex_unlock(&q20_snap_lock);
++}
++
++static void q20_bd_ev_log(void);
++static void q20_bd_diag_fn(struct work_struct *w);
++static DECLARE_DELAYED_WORK(q20_bd_diag_work, q20_bd_diag_fn);
++
++/* 100 ms after a stop: the ring and the records; 2 s after it the records again. */
++static void q20_bd_diag_fn(struct work_struct *w)
++{
++	if (!q20_snap_done[Q20_SNAP_STOP]) {
++		q20_bd_ev_log();
++		q20_bd_snap(Q20_SNAP_STOP);
++		schedule_delayed_work(&q20_bd_diag_work, 2 * HZ - HZ / 10);
++	} else {
++		q20_bd_snap(Q20_SNAP_LATE);
++	}
++}
++
+ /* lock held */
+ static void q20_bd_stop(const char *why, bool pipes_off)
+ {
++	u32 m = q20_bd_sm(SMSM_MODEM_STATE), ap = q20_bd_sm(SMSM_APPS_STATE);
++
+ 	if (q20bd.stopped)
+ 		return;
+ 	q20bd.stopped = true;
+ 	q20bd.why = why;
++	q20_bd_ev('X', m, ap, q20bd.tx_frames);
+ 	if (pipes_off && q20bd.a2 && q20_bd_a2_ok())
+ 		q20_bd_pipes_off();
+-	if (q20bd.irq_on)
++	if (q20bd.irq_on) {
++		q20bd.irq_on = false;	/* disabled once */
+ 		disable_irq_nosync(Q20_A2_IRQ);
++	}
+ 	if (q20bd.ndev) {
+ 		netif_carrier_off(q20bd.ndev);
+ 		netif_stop_queue(q20bd.ndev);
+ 	}
+-	pr_err("%s: the packet data path is stopped until the next boot%s\n", why,
+-	       pipes_off ? " (pipes 4 and 5 off)" : " (BAM not touched)");
++	pr_err("%s: the packet data path is stopped until the next boot%s; SMSM modem 0x%08x, applications 0x%08x\n",
++	       why, pipes_off ? " (pipes 4 and 5 off)" : " (BAM not touched)", m, ap);
++	schedule_delayed_work(&q20_bd_diag_work, HZ / 10);
+ }
+ 
+ /* lock held: may the BAM be touched now? */
+ static bool q20_bd_live(void)
+ {
++	u32 m;
++
+ 	if (q20bd.stopped || !q20bd.attached)
+ 		return false;
+ 	if (!q20_bd_a2_ok()) {
+-		q20_bd_stop("the modem withdrew the A2 power (SMSM 0x2) or is in reset", false);
++		m = q20_bd_sm(SMSM_MODEM_STATE);
++		q20_bd_stop(!(m & SMSM_RESET) ? "the modem withdrew the A2 power (SMSM 0x2 clear, no 0x40)" :
++			    (m & SMSM_A2_POWER_CONTROL) ? "the modem is in reset (SMSM 0x40 set, 0x2 still set)" :
++			    "the modem is in reset (SMSM 0x40 set) and withdrew the A2 power (0x2 clear)", false);
+ 		return false;
+ 	}
+ 	return true;
+ }
+ 
++/*
++ * The SMSM sampler: every 1 ms for 10 s (after the takeover and after each
++ * "up"), the modem's SMSM word is read; a change is an S event, and a
++ * dropped 0x2 or a set 0x40 stops the path at once instead of at the next
++ * uplink packet, interrupt or watch timer.  Reads only.
++ */
++#define Q20_SMP_N	10000
++static struct hrtimer q20_bd_smp;
++static bool q20_bd_smp_ready;
++static unsigned q20_bd_smp_left;
++static u32 q20_bd_smp_last;
++
++static enum hrtimer_restart q20_bd_smp_fn(struct hrtimer *t)
++{
++	u32 m = q20_bd_sm(SMSM_MODEM_STATE);
++
++	if (m != q20_bd_smp_last) {
++		spin_lock(&q20bd.lock);
++		q20_bd_ev('S', q20_bd_smp_last, m, q20_bd_sm(SMSM_APPS_STATE));
++		q20_bd_live();
++		spin_unlock(&q20bd.lock);
++		q20_bd_smp_last = m;
++	}
++	if (!q20_bd_smp_left || !--q20_bd_smp_left)
++		return HRTIMER_NORESTART;
++	hrtimer_forward_now(t, ktime_set(0, NSEC_PER_MSEC));
++	return HRTIMER_RESTART;
++}
++
++/* Process context: (re)start the sampler for Q20_SMP_N ms. */
++static void q20_bd_smp_start(void)
++{
++	if (!q20_bd_smp_ready) {
++		hrtimer_init(&q20_bd_smp, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
++		q20_bd_smp.function = q20_bd_smp_fn;
++		q20_bd_smp_ready = true;
++	}
++	hrtimer_cancel(&q20_bd_smp);	/* never started while its function runs */
++	q20_bd_smp_last = q20_bd_sm(SMSM_MODEM_STATE);
++	q20_bd_smp_left = Q20_SMP_N;
++	hrtimer_start(&q20_bd_smp, ktime_set(0, NSEC_PER_MSEC), HRTIMER_MODE_REL);
++}
++
++/* One event as a line: printk clock, microseconds since the takeover started, letter, words. */
++static void q20_bd_ev_fmt(const struct q20_bd_ev *e, char *buf, size_t len)
++{
++	unsigned long s, u;
++	long long rel = q20_ev_t0 ? (long long)(e->us - q20_ev_t0) : 0;
++
++	q20_bd_split_us(e->us, &s, &u);
++	snprintf(buf, len, "ev [%5lu.%06lu] %+lld us %c 0x%08x 0x%08x 0x%08x", s, u, rel, e->ev, e->a, e->b, e->c);
++}
++
++/* Process context: every kept event, oldest first, each copied under the lock. */
++static void q20_bd_ev_each(void (*out)(void *arg, const char *line), void *arg)
++{
++	struct q20_bd_ev e;
++	unsigned long flags, n, k;
++	char line[96];
++
++	spin_lock_irqsave(&q20bd.lock, flags);
++	n = q20_ev_n;
++	spin_unlock_irqrestore(&q20bd.lock, flags);
++	for (k = n > Q20_EV_N ? n - Q20_EV_N : 0; k < n; k++) {
++		spin_lock_irqsave(&q20bd.lock, flags);
++		if (q20_ev_n - k > Q20_EV_N) {		/* overwritten meanwhile */
++			spin_unlock_irqrestore(&q20bd.lock, flags);
++			continue;
++		}
++		e = q20_ev[k & (Q20_EV_N - 1)];
++		spin_unlock_irqrestore(&q20bd.lock, flags);
++		q20_bd_ev_fmt(&e, line, sizeof(line));
++		out(arg, line);
++	}
++}
++
++static void q20_bd_ev_to_log(void *arg, const char *line)
++{
++	pr_err("%s\n", line);
++}
++
++static void q20_bd_ev_to_seq(void *arg, const char *line)
++{
++	seq_printf((struct seq_file *)arg, "a2 %s\n", line);
++}
++
++/* Process context: the ring into the log (100 ms after a stop). */
++static void q20_bd_ev_log(void)
++{
++	pr_err("events (T takeover, P pipes off, 5/4 pipe set up, N/n up/down, O OPEN, U uplink, I interrupt, i interrupt after the stop, D downlink, S SMSM change, X stop):\n");
++	q20_bd_ev_each(q20_bd_ev_to_log, NULL);
++}
++
+ /* ---- DMUX ------------------------------------------------------------------------ */
+ 
+-static void q20_bd_hdr(u8 *h, u8 cmd, u8 ch, u16 len)
++/* struct bam_mux_hdr (bam_dmux_private.h), little-endian. */
++static void q20_bd_hdr(u8 *h, u8 cmd, u8 ch, u16 len, u8 pad)
+ {
+ 	h[0] = Q20_MUX_MAGIC & 0xff;
+ 	h[1] = Q20_MUX_MAGIC >> 8;
+ 	h[2] = 0;		/* reserved */
+ 	h[3] = cmd;
+-	h[4] = 0;		/* pad_len: BB10 sends no padding */
++	h[4] = pad;		/* pad_len: bytes after the payload up to a multiple of 4 */
+ 	h[5] = ch;
+-	h[6] = len & 0xff;
++	h[6] = len & 0xff;	/* pkt_len: the payload without the padding */
+ 	h[7] = len >> 8;
+ }
+ 
+@@ -290,7 +578,7 @@ static int q20_bd_ul_post(u32 n)
+ 	u32 slot = (q20bd.ul_wr / 8) % Q20_TXN;
+ 
+ 	d->addr = q20bd.tx_pool_phys + slot * Q20_BUF;
+-	d->size_flags = n | ((Q20_DESC_INT | Q20_DESC_EOT) << 16);
++	d->size_flags = n | (Q20_DESC_EOT << 16);
+ 	wmb();
+ 	q20bd.ul_wr = (q20bd.ul_wr + 8) & (Q20_FIFO - 1);
+ 	q20_bd_w(P_EVNT_REG(Q20_UL), q20bd.ul_wr);
+@@ -321,17 +609,18 @@ static void q20_bd_ul_reap(void)
+ 		netif_wake_queue(q20bd.ndev);
+ }
+ 
+-/* lock held: send OPEN (command 4, as BB10) for channel 0. */
++/* lock held: send OPEN (command 4, as BB10) for channel 0; only in reply to the modem's OPEN. */
+ static void q20_bd_send_open(void)
+ {
+ 	q20_bd_ul_reap();
+ 	if (q20bd.stopped || q20bd.ul_inflight >= Q20_TXN)
+ 		return;
+-	q20_bd_hdr(q20_bd_ul_slot(), Q20_MUX_OPEN_NO_A2_PC, Q20_CH, 0);
++	q20_bd_hdr(q20_bd_ul_slot(), Q20_MUX_OPEN_NO_A2_PC, Q20_CH, 0, 0);
+ 	q20_bd_ul_post(Q20_MUX_HDR);
++	q20_bd_ev('O', q20bd.ul_wr, Q20_CH, q20_bd_sm(SMSM_MODEM_STATE));
+ 	q20bd.opens_sent++;
+ 	q20bd.open_sent = true;
+-	pr_info("OPEN (command 4) sent for channel %d\n", Q20_CH);
++	pr_info("OPEN (command 4) sent for channel %d in reply to the modem's OPEN\n", Q20_CH);
+ }
+ 
+ /* lock held: one downlink buffer of n bytes. */
+@@ -348,6 +637,7 @@ static void q20_bd_rx_frame(const u8 *b, u32 n)
+ 	pad = b[4];
+ 	ch = b[5];
+ 	len = b[6] | (b[7] << 8);
++	q20_bd_ev('D', n, cmd | (ch << 8) | (pad << 16), len);
+ 	if (n < Q20_MUX_HDR || n > Q20_BUF || magic != Q20_MUX_MAGIC || ch > 15 ||
+ 	    Q20_MUX_HDR + len + pad > n) {
+ 		q20bd.rx_bad++;
+@@ -365,8 +655,11 @@ static void q20_bd_rx_frame(const u8 *b, u32 n)
+ 		pr_info("the modem sent OPEN (command %u, reserved 0x%02x) for channel %u\n", cmd, b[2], ch);
+ 		if (ch == Q20_CH) {
+ 			q20bd.remote_closed = false;
+-			if (dev)
++			if (dev) {
+ 				netif_carrier_on(dev);
++				/* BB10: OPEN (command 4) when the modem's OPEN arrives for its open stream */
++				q20_bd_send_open();
++			}
+ 		}
+ 		return;
+ 	case Q20_MUX_CLOSE:
+@@ -470,25 +763,31 @@ static void q20_bd_service(void)
+ 
+ static irqreturn_t q20_bd_irq(int irq, void *data)
+ {
+-	u32 src, st;
++	u32 src, st, st4, st5;
+ 
+ 	spin_lock(&q20bd.lock);
+ 	q20bd.irqs++;
+ 	if (!q20_bd_live()) {
+-		disable_irq_nosync(irq);
++		q20_bd_ev('i', q20_bd_sm(SMSM_MODEM_STATE), 0, 0);
++		if (q20bd.irq_on) {	/* q20_bd_stop() disabled it already otherwise */
++			q20bd.irq_on = false;
++			disable_irq_nosync(irq);
++		}
+ 		goto out;
+ 	}
+ 	src = q20_bd_r(BAM_IRQ_SRCS_EE0);
++	st4 = (src & (1 << Q20_UL)) ? q20_bd_r(P_IRQ_STTS(Q20_UL)) : 0;
++	st5 = (src & (1 << Q20_DL)) ? q20_bd_r(P_IRQ_STTS(Q20_DL)) : 0;
++	q20_bd_ev('I', src, (q20_bd_r(P_SW_OFSTS(Q20_UL)) & 0xffff) | (st4 << 16),
++		  (q20_bd_r(P_SW_OFSTS(Q20_DL)) & 0xffff) | (st5 << 16));
+ 	if (src & (1 << Q20_DL)) {
+-		st = q20_bd_r(P_IRQ_STTS(Q20_DL));
+-		q20_bd_w(P_IRQ_CLR(Q20_DL), st);
+-		if (st & P_IRQ_ERR)
++		q20_bd_w(P_IRQ_CLR(Q20_DL), st5);
++		if (st5 & P_IRQ_ERR)
+ 			q20bd.errors++;
+ 	}
+ 	if (src & (1 << Q20_UL)) {
+-		st = q20_bd_r(P_IRQ_STTS(Q20_UL));
+-		q20_bd_w(P_IRQ_CLR(Q20_UL), st);
+-		if (st & P_IRQ_ERR)
++		q20_bd_w(P_IRQ_CLR(Q20_UL), st4);
++		if (st4 & P_IRQ_ERR)
+ 			q20bd.errors++;
+ 	}
+ 	if (src & 0x80000000) {
+@@ -714,6 +1013,10 @@ static void q20_bd_pipe_init(int pipe, bool producer, dma_addr_t fifo)
+ /*
+  * Buffers, the SMSM item and the mapping, without touching the BAM.
+  * A failure leaves the BAM as BB10 left it.
++ * smem_get_entry() here runs once at boot: at arch_initcall (dataearly),
++ * before msm_smd_init(), it takes no lock; at late_initcall (data) it takes
++ * and releases SFPB hardware mutex 3, as every smem_get_entry() after
++ * module_init does.  Nothing after a stop calls it (q20_bd_smem_text()).
+  */
+ static noinline int q20_bd_prepare(void)
+ {
+@@ -810,9 +1113,12 @@ static noinline int q20_bd_attach(void)
+ 			(((q20bd.wr5 & 0xffff) - (q20bd.rd5 & 0xffff)) & ((q20bd.size5 & 0xffff) - 1)) / 8);
+ 
+ 	spin_lock_irqsave(&q20bd.lock, flags);
++	q20_ev_t0 = q20_bd_now_us();
++	q20_bd_ev('T', q20bd.rd5 & 0xffff, q20bd.wr5 & 0xffff, q20_bd_sm(SMSM_MODEM_STATE));
+ 	/* 1. QNX's pipes off: the A2 stops writing into QNX's buffers */
+ 	q20_bd_pipes_off();
+ 	udelay(100);
++	q20_bd_ev('P', q20_bd_r(P_CTRL(Q20_UL)), q20_bd_r(P_CTRL(Q20_DL)), q20_bd_r(P_SW_OFSTS(Q20_DL)) & 0xffff);
+ 	if ((q20_bd_r(P_CTRL(Q20_DL)) & P_EN) || (q20_bd_r(P_CTRL(Q20_UL)) & P_EN)) {
+ 		q20_bd_stop("pipe 4 or 5 stayed enabled", true);
+ 		spin_unlock_irqrestore(&q20bd.lock, flags);
+@@ -828,8 +1134,10 @@ static noinline int q20_bd_attach(void)
+ 	q20bd.dl_wr = Q20_RXN * 8;
+ 	wmb();
+ 	q20_bd_w(P_EVNT_REG(Q20_DL), q20bd.dl_wr);
++	q20_bd_ev('5', q20_bd_r(P_CTRL(Q20_DL)), q20_bd_r(P_IRQ_STTS(Q20_DL)), q20_bd_r(BAM_IRQ_STTS));
+ 	/* 3. pipe 4 */
+ 	q20_bd_pipe_init(Q20_UL, false, q20bd.ul_fifo_phys);
++	q20_bd_ev('4', q20_bd_r(P_CTRL(Q20_UL)), q20_bd_r(P_IRQ_STTS(Q20_UL)), q20_bd_r(BAM_IRQ_STTS));
+ 	q20bd.ul_wr = q20bd.ul_done = 0;
+ 	/* stale status, before the interrupt is taken */
+ 	st4 = q20_bd_r(P_IRQ_STTS(Q20_UL));
+@@ -858,6 +1166,7 @@ static noinline int q20_bd_attach(void)
+ 	q20bd.watch.function = q20_bd_watch_fn;
+ 	q20bd.watch.data = 0;
+ 	mod_timer(&q20bd.watch, jiffies + HZ);
++	q20_bd_smp_start();
+ 	return 0;
+ }
+ 
+@@ -876,11 +1185,23 @@ static int q20_bd_open(struct net_device *dev)
+ {
+ 	unsigned long flags;
+ 
++	bool live;
++
+ 	if (!q20bd.attached && !q20bd.stopped)
+ 		q20_bd_attach();	/* the first up: the takeover (RTNL held, process context) */
++	else if (q20bd.attached && !q20bd.stopped)
++		q20_bd_smp_start();	/* the first frames of this up, sampled too */
+ 	spin_lock_irqsave(&q20bd.lock, flags);
+-	if (q20_bd_live()) {
+-		q20_bd_send_open();
++	live = q20_bd_live();
++	q20_bd_ev('N', q20bd.mode, q20bd.remote_closed, q20_bd_sm(SMSM_MODEM_STATE));
++	if (live) {
++		/*
++		 * No OPEN: the modem holds channel 0 open since BB10's OPEN
++		 * (command 4), and BB10 never opens it twice; OPEN goes only in
++		 * reply to the modem's own OPEN (q20_bd_rx_frame()).
++		 */
++		pr_info("%s up: channel %d %s; no OPEN sent (BB10 opened it)\n", dev->name, Q20_CH,
++			q20bd.remote_closed ? "closed by the modem" : "open");
+ 		if (!q20bd.remote_closed)
+ 			netif_carrier_on(dev);
+ 	} else {
+@@ -896,6 +1217,11 @@ static int q20_bd_open(struct net_device *dev)
+ /* Never CLOSE (BB10 never sends it): only the queue stops. */
+ static int q20_bd_stop_dev(struct net_device *dev)
+ {
++	unsigned long flags;
++
++	spin_lock_irqsave(&q20bd.lock, flags);
++	q20_bd_ev('n', q20bd.mode, q20bd.remote_closed, q20_bd_sm(SMSM_MODEM_STATE));
++	spin_unlock_irqrestore(&q20bd.lock, flags);
+ 	netif_stop_queue(dev);
+ 	return 0;
+ }
+@@ -903,10 +1229,13 @@ static int q20_bd_stop_dev(struct net_device *dev)
+ static netdev_tx_t q20_bd_xmit(struct sk_buff *skb, struct net_device *dev)
+ {
+ 	unsigned qos = (q20bd.mode & RMNET_MODE_QOS) ? Q20_QOS_HDR : 0;
++	unsigned len = qos + skb->len;			/* pkt_len: QoS header and IP packet */
++	unsigned pad = (4 - (len & 3)) & 3;		/* msm_bam_dmux_write(): up to a multiple of 4 */
+ 	unsigned long flags;
++	const u8 *ip;
+ 	u8 *b;
+ 
+-	if (!(q20bd.mode & RMNET_MODE_LLP_IP) || skb->len + qos + Q20_MUX_HDR > Q20_BUF) {
++	if (!(q20bd.mode & RMNET_MODE_LLP_IP) || Q20_MUX_HDR + len + pad > Q20_BUF) {
+ 		pr_info_ratelimited("%s: packet dropped: %s\n", dev->name,
+ 				    (q20bd.mode & RMNET_MODE_LLP_IP) ? "too long" : "Ethernet mode (RMNET_IOCTL_SET_LLP_IP first)");
+ 		dev->stats.tx_dropped++;
+@@ -930,14 +1259,18 @@ static netdev_tx_t q20_bd_xmit(struct sk_buff *skb, struct net_device *dev)
+ 		return NETDEV_TX_BUSY;
+ 	}
+ 	b = q20_bd_ul_slot();
+-	q20_bd_hdr(b, Q20_MUX_DATA, Q20_CH, qos + skb->len);
++	q20_bd_hdr(b, Q20_MUX_DATA, Q20_CH, len, pad);
+ 	if (qos) {
+ 		/* version 1, flags 0, flow ID 0 (skb->mark is netd's fwmark here, not a QoS flow) */
+ 		memset(b + Q20_MUX_HDR, 0, Q20_QOS_HDR);
+ 		b[Q20_MUX_HDR] = 1;
+ 	}
+ 	skb_copy_bits(skb, 0, b + Q20_MUX_HDR + qos, skb->len);
+-	q20_bd_ul_post(Q20_MUX_HDR + qos + skb->len);
++	memset(b + Q20_MUX_HDR + len, 0, pad);
++	q20_bd_ul_post(Q20_MUX_HDR + len + pad);
++	ip = b + Q20_MUX_HDR + qos;	/* version and protocol only: no address, no payload */
++	q20_bd_ev('U', Q20_MUX_HDR + len + pad, skb->len ? ip[0] : 0,
++		  (skb->len >= 10 ? ((ip[0] >> 4) == 6 ? ip[6] : ip[9]) : 0) | (pad << 8));
+ 	if (q20bd.ul_inflight >= Q20_TXN)
+ 		netif_stop_queue(dev);
+ 	q20bd.tx_frames++;
+@@ -1055,6 +1388,7 @@ void __init q20_bd_init(void)
+ 	int rc;
+ 
+ 	register_reboot_notifier(&q20_bd_reboot_nb);
++	q20_bd_snap(Q20_SNAP_BOOT);	/* the modem's failure records at late_initcall: the baseline */
+ 	if (!q20bd.a2 && q20_bd_prepare())
+ 		pr_err("%s: rmnet0 will not attach\n", q20bd.why);
+ 	dev = alloc_netdev(0, "rmnet0", q20_bd_setup);
+@@ -1086,6 +1420,7 @@ void q20_bd_quiesce(void)
+ void q20_bd_proc_show(struct seq_file *m)
+ {
+ 	unsigned long flags;
++	unsigned s, i;
+ 
+ 	seq_printf(m, "a2 boot reservation: %s; %u buffer(s) posted by QNX (%u bytes), %u range(s), %u in Linux memory, %u bytes reserved, %u in use; uplink %u pending\n",
+ 		   q20_rsv_words[q20_rsv_state], q20_rsv_posted, q20_rsv_bytes, q20_rsv_ranges, q20_rsv_linux,
+@@ -1112,5 +1447,14 @@ void q20_bd_proc_show(struct seq_file *m)
+ 		   q20bd.rx_frames, q20bd.rx_data, q20bd.rx_drop, q20bd.rx_bad, q20bd.rx_other_ch,
+ 		   q20bd.rx_open, q20bd.rx_close, q20bd.rx_qos_strip, q20bd.tx_frames, q20bd.tx_busy,
+ 		   q20bd.tx_drop, q20bd.errors);
++	seq_printf(m, "a2 events: %lu since boot, the last %lu below; SMSM sampler %u ms left\n",
++		   q20_ev_n, min_t(unsigned long, q20_ev_n, Q20_EV_N), q20_bd_smp_left);
+ 	spin_unlock_irqrestore(&q20bd.lock, flags);
++	q20_bd_ev_each(q20_bd_ev_to_seq, m);
++	mutex_lock(&q20_snap_lock);
++	for (s = 0; s < Q20_SNAP_N; s++)
++		for (i = 0; q20_snap_done[s] && i < Q20_SMEM_ITEMS; i++)
++			seq_printf(m, "modem record %s, SMEM item %u (%s): %s\n", q20_snap_words[s],
++				   q20_bd_smem_items[i].id, q20_bd_smem_items[i].name, q20_snap[s][i]);
++	mutex_unlock(&q20_snap_lock);
+ }

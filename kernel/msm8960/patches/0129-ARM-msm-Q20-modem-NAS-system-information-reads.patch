@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ARM: msm: Q20: modem: NAS system information reads
+
+The allow-list lets a client read the serving system and the signal
+strength, but not why the modem stays on one radio technology.  On a
+network where the phone never uses LTE, the answer is in three NAS
+reads, which qmi-query now sends:
+
+- get system selection preference 0x0034: mode, band and service
+  domain preferences, usage setting and voice domain preference;
+- get system information 0x004D: service status and domain per radio
+  technology, with the registration reject domain and cause;
+- get signal information 0x004F: signal values per radio technology.
+
+All three take no request TLV and change nothing.  The writes next to
+them (set system selection preference 0x0033 and the other NAS
+selection and registration messages) stay refused.
+
+---
+ arch/arm/mach-msm/board-q20-modem.c | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm/mach-msm/board-q20-modem.c b/arch/arm/mach-msm/board-q20-modem.c
+--- a/arch/arm/mach-msm/board-q20-modem.c
++++ b/arch/arm/mach-msm/board-q20-modem.c
+@@ -314,7 +314,7 @@ static void q20_mdm_fifo_get(struct q20_mdm_ch *ch, u32 off, void *dst, u32 n)
+ 
+ /*
+  * (service, message) a control point may send: exactly what qmi-query and the RIL send (their
+- * sources, 2026-12-10), message IDs of the public QMI definitions.  No reset, abort, event or
++ * sources, 2026-12-11), message IDs of the public QMI definitions.  No reset, abort, event or
+  * indication registration, data format or binding message.
+  */
+ static const struct { u8 svc; u16 msg; } q20_mdm_allowed[] = {
+@@ -330,8 +330,10 @@ static const struct { u8 svc; u16 msg; } q20_mdm_allowed[] = {
+ 	{ Q20_QMI_WDA, 0x0021 },
+ 	/* DMS: capabilities, revision, IDs, operating mode (get) */
+ 	{ Q20_QMI_DMS, 0x0020 }, { Q20_QMI_DMS, 0x0023 }, { Q20_QMI_DMS, 0x0025 }, { Q20_QMI_DMS, 0x002D },
+-	/* NAS: signal strength, serving system */
+-	{ Q20_QMI_NAS, 0x0020 }, { Q20_QMI_NAS, 0x0024 },
++	/* NAS: signal strength, serving system, system selection preference (get), system
++	 * information, signal information */
++	{ Q20_QMI_NAS, 0x0020 }, { Q20_QMI_NAS, 0x0024 }, { Q20_QMI_NAS, 0x0034 }, { Q20_QMI_NAS, 0x004D },
++	{ Q20_QMI_NAS, 0x004F },
+ 	/* UIM: read transparent, read record, file attributes, card status */
+ 	{ Q20_QMI_UIM, 0x0020 }, { Q20_QMI_UIM, 0x0021 }, { Q20_QMI_UIM, 0x0024 }, { Q20_QMI_UIM, 0x002F },
+ };

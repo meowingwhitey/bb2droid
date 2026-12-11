@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright The bb2droid Authors
+// BlackBerry Classic (Q20) — Q20ModemData: hands the modem's data call to Android as a mobile network.
+// A persistent app watches /data/local/modem with inotify and reads the settings the QMI data program writes
+// there (qmi-data.env: the interface, its addresses, DNS servers and MTU) only when they change; no timer, no
+// foreground service, nothing at all while the folder does not exist. It registers a NetworkAgent with the
+// cellular transport
+// and the INTERNET capability. ConnectivityService then sets up netd's network and the DNS resolver for the
+// interface, validates the network, and apps see an ordinary mobile data connection. It does not talk to
+// the modem and does not configure the interface's addresses (the QMI program does).
+// Signed with the platform key for android.permission.NETWORK_FACTORY (a signature permission).
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+android_app {
+    name: "Q20ModemData",
+    system_ext_specific: true,
+    privileged: true,
+    certificate: "platform",
+    platform_apis: true,
+    srcs: ["src/**/*.java"],
+    optimize: {
+        enabled: false,
+    },
+    dex_preopt: {
+        enabled: false,
+    },
+}

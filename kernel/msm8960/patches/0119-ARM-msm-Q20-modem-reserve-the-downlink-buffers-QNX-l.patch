@@ -1,0 +1,317 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ARM: msm: Q20: modem: reserve the downlink buffers QNX left
+ posted to the A2
+
+After the handoff the descriptors QNX posted on A2 BAM pipe 5 (BB10
+posts 32 receive buffers of 2 KiB) stay armed until pipe 5 is taken
+over: each downlink frame is written into the next of them and the BAM
+writes the descriptor back into QNX's FIFO.  Those pages are, after the
+handoff, most likely memory Linux owns.
+
+With CONFIG_Q20_MODEM and q20_modem=cntl, data or dataearly,
+q20_a2_map_io() runs from q20_map_io(), right after the SMEM mapping
+and before bootmem and the page allocator take over from memblock:
+
+- if the modem's SMSM word shows the A2 powered and not in reset, it
+  maps the A2 BAM statically (0xFA880000) and reads pipe 5's control,
+  descriptor FIFO address and size, and its read and write offsets;
+- if they are as BB10 leaves them, it maps QNX's FIFO (0xFA884000),
+  reads the outstanding descriptors (address and size only; packet
+  contents are never read), and memblock_reserve()s every buffer and
+  the FIFO that lie in Linux memory, for the whole boot;
+- it logs the counts and sizes; nothing is written to the BAM, the
+  FIFO or a buffer.
+
+Values not as BB10 leaves them reserve nothing; a buffer that overlaps
+memory already in use (the kernel, early page tables, CMA) cannot be
+protected without writing and is logged.  In both cases, and when the
+A2 was not powered, the data path refuses to take the BAM over.
+/proc/q20_modem shows the result.
+
+board-q20.c, which the release kernel builds, gets an include in place
+of a blank line and an empty macro on its msm_map_msm8960_io() line.
+The release kernel is unchanged.
+---
+ arch/arm/mach-msm/board-q20-bamdmux.c      | 172 ++++++++++++++++++++++++++++-
+ arch/arm/mach-msm/board-q20.c              |   4 +-
+ arch/arm/mach-msm/include/mach/q20_modem.h |  15 ++-
+ 3 files changed, 187 insertions(+), 4 deletions(-)
+
+diff --git a/arch/arm/mach-msm/board-q20-bamdmux.c b/arch/arm/mach-msm/board-q20-bamdmux.c
+index 9ebe26d..ae5aabc 100644
+--- a/arch/arm/mach-msm/board-q20-bamdmux.c
++++ b/arch/arm/mach-msm/board-q20-bamdmux.c
+@@ -18,6 +18,9 @@
+  * no global BAM reset, OPEN as command 4, never CLOSE.
+  * bam_dmux.c itself is not used.
+  *
++ * At boot (map_io, with any q20_modem= other than off) QNX's posted downlink
++ * buffers are reserved read-only before the page allocator runs (see
++ * q20_a2_map_io() below); the takeover is refused unless that succeeded.
+  * At the first "ip link set rmnet0 up" (q20_modem=data; at arch_initcall
+  * with q20_modem=dataearly, so that the A2 stops writing into QNX's buffers
+  * sooner), after read-only checks
+@@ -87,7 +90,9 @@
+ #include <linux/reboot.h>
+ #include <linux/seq_file.h>
+ #include <linux/ratelimit.h>
++#include <linux/memblock.h>
+ #include <asm/mach-types.h>
++#include <asm/mach/map.h>
+ #include <mach/msm_smsm.h>
+ #include <mach/irqs.h>
+ #include <mach/q20_modem.h>
+@@ -520,7 +525,65 @@ static void q20_bd_watch_fn(unsigned long data)
+ 	spin_unlock_irqrestore(&q20bd.lock, flags);
+ }
+ 
+-/* ---- set-up at arch_initcall --------------------------------------------------------- */
++/* ---- QNX's posted downlink buffers, reserved before the allocator runs ----------------- */
++
++/*
++ * Until pipe 5 is taken over, the descriptors QNX posted on it stay armed:
++ * each downlink frame is written into the next of QNX's receive buffers
++ * (32 of 2 KiB on BB10), and the BAM writes each descriptor back into
++ * QNX's descriptor FIFO.  Those pages are, after the handoff, most likely
++ * memory Linux owns.  q20_a2_map_io() runs from q20_map_io(), after the
++ * SMEM mapping and before bootmem and the page allocator take over from
++ * memblock, with q20_modem=cntl, data or dataearly: it maps the A2 BAM
++ * (static, 0xFA880000) and QNX's FIFO (static, 0xFA884000), reads pipe 5's
++ * registers and the outstanding descriptors, and memblock_reserve()s every
++ * buffer and the FIFO that lie in Linux memory.  Nothing is written to the
++ * BAM, the FIFO or a buffer; packet contents are never read.  The pages stay
++ * reserved for the whole boot (at most 64 KiB and the FIFO's page).
++ * Fail-safe: values that are not as BB10 leaves them reserve nothing and
++ * the data path refuses to take the BAM over; so does a range that overlaps
++ * memory already in use (the kernel, early page tables, CMA): that is
++ * logged, as it cannot be fixed without writing.
++ */
++#define Q20_A2_VIRT		0xFA880000		/* static mapping of the A2 BAM */
++#define Q20_A2_FIFO_VIRT	0xFA884000		/* QNX's pipe 5 FIFO, up to 16 KiB */
++#define Q20_A2_FIFO_MAX		0x2000
++#define Q20_RSV_MAX		(Q20_A2_FIFO_MAX / 8 + 1)
++
++enum { Q20_RSV_NOT_RUN, Q20_RSV_OK, Q20_RSV_NO_A2, Q20_RSV_ODD, Q20_RSV_IN_USE };
++static const char *const q20_rsv_words[] = {
++	"not run (q20_modem=off at boot)", "done", "not done: the A2 was not powered",
++	"not done: pipe 5 not as BB10 leaves it", "incomplete: a buffer overlaps memory already in use",
++};
++static int q20_rsv_state;
++static unsigned q20_rsv_posted, q20_rsv_bytes, q20_rsv_ranges, q20_rsv_linux, q20_rsv_inuse, q20_rsv_ul;
++static u32 q20_rsv_fifo, q20_rsv_fifo_size, q20_rsv_reserved;
++
++static struct { u32 start, end; } q20_rsv_r[Q20_RSV_MAX] __initdata;
++
++static void __init q20_rsv_add(u32 start, u32 len, unsigned *n)
++{
++	q20_rsv_r[*n].start = start & PAGE_MASK;
++	q20_rsv_r[*n].end = PAGE_ALIGN(start + len);
++	(*n)++;
++}
++
++/* Sort by start and merge overlapping or adjacent ranges; returns the new count. */
++static unsigned __init q20_rsv_merge(unsigned n)
++{
++	unsigned i, j, k = 0;
++
++	for (i = 1; i < n; i++)
++		for (j = i; j > 0 && q20_rsv_r[j - 1].start > q20_rsv_r[j].start; j--)
++			swap(q20_rsv_r[j - 1], q20_rsv_r[j]);
++	for (i = 0; i < n; i++) {
++		if (k && q20_rsv_r[i].start <= q20_rsv_r[k - 1].end)
++			q20_rsv_r[k - 1].end = max(q20_rsv_r[k - 1].end, q20_rsv_r[i].end);
++		else
++			q20_rsv_r[k++] = q20_rsv_r[i];
++	}
++	return k;
++}
+ 
+ static bool q20_bd_rev_ok(u32 r)
+ {
+@@ -528,6 +591,104 @@ static bool q20_bd_rev_ok(u32 r)
+ 	return (r >= 3 && r <= 5) || (r >= 0x10 && r <= 0x12);	/* BB10's bamcore_check */
+ }
+ 
++void __init q20_a2_map_io(void)
++{
++	static struct map_desc bam __initdata = {
++		.virtual = Q20_A2_VIRT,
++		.pfn = __phys_to_pfn(Q20_A2_PHYS),
++		.length = Q20_A2_SIZE,
++		.type = MT_DEVICE,
++	};
++	static struct map_desc fifo __initdata = {
++		.virtual = Q20_A2_FIFO_VIRT,
++		.type = MT_DEVICE,
++	};
++	void __iomem *a2 = (void __iomem *)Q20_A2_VIRT;
++	void __iomem *f;
++	u32 __iomem *sm;
++	unsigned size = 0, n = 0, i;
++	u32 m, rev, c5, base, fsize, rd, wr, off, addr, len;
++
++	if (!machine_is_bb_classic() || q20_mdm_mode == Q20_MDM_OFF)
++		return;
++	sm = (u32 __iomem *)smem_get_entry(SMEM_SMSM_SHARED_STATE, &size);
++	if (!sm || size < 4 * (SMSM_MODEM_STATE + 1)) {
++		q20_rsv_state = Q20_RSV_ODD;
++		goto out;
++	}
++	m = __raw_readl(sm + SMSM_MODEM_STATE);
++	if (!(m & SMSM_A2_POWER_CONTROL) || (m & SMSM_RESET)) {
++		q20_rsv_state = Q20_RSV_NO_A2;	/* a BAM without power does not write either */
++		goto out;
++	}
++	iotable_init(&bam, 1);
++	rev = readl_relaxed(a2 + BAM_REVISION);
++	c5 = readl_relaxed(a2 + P_CTRL(Q20_DL));
++	fsize = readl_relaxed(a2 + P_FIFO_SIZES(Q20_UL)) & 0xffff;
++	if (fsize >= 8 && !(fsize & (fsize - 1)))
++		q20_rsv_ul = (((readl_relaxed(a2 + P_EVNT_REG(Q20_UL)) & 0xffff) -
++			       (readl_relaxed(a2 + P_SW_OFSTS(Q20_UL)) & 0xffff)) & (fsize - 1)) / 8;
++	if (!q20_bd_rev_ok(rev)) {
++		q20_rsv_state = Q20_RSV_ODD;
++		goto out;
++	}
++	if (!(c5 & P_EN)) {
++		q20_rsv_state = Q20_RSV_OK;	/* pipe 5 off: the BAM writes nothing */
++		goto out;
++	}
++	base = readl_relaxed(a2 + P_DESC_FIFO_ADDR(Q20_DL));
++	fsize = readl_relaxed(a2 + P_FIFO_SIZES(Q20_DL)) & 0xffff;
++	rd = readl_relaxed(a2 + P_SW_OFSTS(Q20_DL)) & 0xffff;
++	wr = readl_relaxed(a2 + P_EVNT_REG(Q20_DL)) & 0xffff;
++	q20_rsv_fifo = base;
++	q20_rsv_fifo_size = fsize;
++	if ((c5 & 0x3A) != 0x2A || fsize < 8 || fsize > Q20_A2_FIFO_MAX || (fsize & (fsize - 1)) ||
++	    !base || (base & 7) || rd >= fsize || wr >= fsize || (rd & 7) || (wr & 7)) {
++		q20_rsv_state = Q20_RSV_ODD;
++		goto out;
++	}
++	fifo.pfn = __phys_to_pfn(base & PAGE_MASK);
++	fifo.length = PAGE_ALIGN((base & ~PAGE_MASK) + fsize);
++	iotable_init(&fifo, 1);
++	f = (void __iomem *)(Q20_A2_FIFO_VIRT + (base & ~PAGE_MASK));
++	q20_rsv_posted = ((wr - rd) & (fsize - 1)) / 8;
++	for (i = 0, off = rd; i < q20_rsv_posted; i++, off = (off + 8) & (fsize - 1)) {
++		addr = readl_relaxed(f + off);
++		len = readl_relaxed(f + off + 4) & 0xffff;
++		if (!addr || !len || (addr & 3) || addr + len < addr) {
++			q20_rsv_state = Q20_RSV_ODD;
++			goto out;
++		}
++		q20_rsv_bytes += len;
++		q20_rsv_add(addr, len, &n);
++	}
++	q20_rsv_add(base, fsize, &n);	/* the BAM writes the descriptors back */
++	n = q20_rsv_merge(n);
++	q20_rsv_ranges = n;
++	for (i = 0; i < n; i++) {
++		u32 s0 = q20_rsv_r[i].start, l0 = q20_rsv_r[i].end - s0;
++
++		if (!memblock_is_memory(s0) && !memblock_is_memory(s0 + l0 - 1))
++			continue;	/* not memory Linux was given */
++		q20_rsv_linux++;
++		if (memblock_is_region_reserved(s0, l0)) {
++			q20_rsv_inuse++;
++			continue;
++		}
++		if (!memblock_reserve(s0, l0))
++			q20_rsv_reserved += l0;
++		else
++			q20_rsv_inuse++;
++	}
++	q20_rsv_state = q20_rsv_inuse ? Q20_RSV_IN_USE : Q20_RSV_OK;
++out:
++	pr_info("QNX's downlink queue at the handoff (pipe 5): %u buffer(s) posted, %u bytes, FIFO 0x%08x/0x%x; %u range(s), %u in Linux memory, %u bytes reserved, %u already in use; uplink: %u descriptor(s) pending; reservation %s\n",
++		q20_rsv_posted, q20_rsv_bytes, q20_rsv_fifo, q20_rsv_fifo_size, q20_rsv_ranges, q20_rsv_linux,
++		q20_rsv_reserved, q20_rsv_inuse, q20_rsv_ul, q20_rsv_words[q20_rsv_state]);
++}
++
++/* ---- set-up at arch_initcall --------------------------------------------------------- */
++
+ /* bam_pipe_init(): system mode, our FIFO; the pipe is off on entry. */
+ static void q20_bd_pipe_init(int pipe, bool producer, dma_addr_t fifo)
+ {
+@@ -598,6 +759,12 @@ static noinline int q20_bd_attach(void)
+ 
+ 	if (q20bd.attached || q20bd.stopped)
+ 		return q20bd.attached && !q20bd.stopped ? 0 : -ENETDOWN;
++	if (q20_rsv_state != Q20_RSV_OK) {
++		pr_err("QNX's posted downlink buffers were not all reserved at boot (%s): BAM not touched\n",
++		       q20_rsv_words[q20_rsv_state]);
++		q20bd.why = "the boot-time reservation of QNX's buffers did not succeed";
++		return -ENETDOWN;
++	}
+ 	rc = q20_bd_prepare();
+ 	if (rc) {
+ 		pr_err("%s: BAM not touched\n", q20bd.why);
+@@ -912,6 +1079,9 @@ void q20_bd_proc_show(struct seq_file *m)
+ {
+ 	unsigned long flags;
+ 
++	seq_printf(m, "a2 boot reservation: %s; %u buffer(s) posted by QNX (%u bytes), %u range(s), %u in Linux memory, %u bytes reserved, %u in use; uplink %u pending\n",
++		   q20_rsv_words[q20_rsv_state], q20_rsv_posted, q20_rsv_bytes, q20_rsv_ranges, q20_rsv_linux,
++		   q20_rsv_reserved, q20_rsv_inuse, q20_rsv_ul);
+ 	if (q20_mdm_mode != Q20_MDM_DATA)
+ 		return;
+ 	spin_lock_irqsave(&q20bd.lock, flags);
+diff --git a/arch/arm/mach-msm/board-q20.c b/arch/arm/mach-msm/board-q20.c
+index 4d64c7d..79cd739 100644
+--- a/arch/arm/mach-msm/board-q20.c
++++ b/arch/arm/mach-msm/board-q20.c
+@@ -68,7 +68,7 @@
+ #include <mach/socinfo.h>
+ #include <mach/mpm.h>
+ #include <mach/q20_breadcrumb.h>
+-
++#include <mach/q20_modem.h>
+ #include "timer.h"
+ 
+ /* AP watchdog (WDT0) registers, relative to MSM_TMR0_BASE (0x0208A000). */
+@@ -375,7 +375,7 @@ static void __init q20_map_breadcrumb(void) { }
+ static void __init q20_map_io(void)
+ {
+ 	msm_shared_ram_phys = Q20_SHARED_RAM_PHYS;
+-	msm_map_msm8960_io();
++	msm_map_msm8960_io(); Q20_A2_MAP_IO();
+ 	q20_map_breadcrumb();
+ 	q20_breadcrumb(0x30);
+ #ifdef CONFIG_Q20_BREADCRUMB
+diff --git a/arch/arm/mach-msm/include/mach/q20_modem.h b/arch/arm/mach-msm/include/mach/q20_modem.h
+index 9b85568..945516a 100644
+--- a/arch/arm/mach-msm/include/mach/q20_modem.h
++++ b/arch/arm/mach-msm/include/mach/q20_modem.h
+@@ -2,11 +2,17 @@
+ /* Copyright The bb2droid Authors */
+ /*
+  * BlackBerry Classic (Q20): the modem's QMUX control channels and packet
+- * data path (board-q20-modem.c, CONFIG_Q20_MODEM, test configuration only).
++ * data path (board-q20-modem.c, board-q20-bamdmux.c, CONFIG_Q20_MODEM,
++ * test configuration only).
++ *
++ * Without the option this header holds one empty macro and declares
++ * nothing, so board-q20.c, which the release kernel builds, stays byte for
++ * byte the same.
+  */
+ #ifndef __ARCH_ARM_MACH_MSM_Q20_MODEM_H
+ #define __ARCH_ARM_MACH_MSM_Q20_MODEM_H
+ 
++#ifdef CONFIG_Q20_MODEM
+ #define Q20_MDM_OFF	0	/* q20_modem=off (default) */
+ #define Q20_MDM_CNTL	1	/* q20_modem=cntl: /dev/smdcntl0-9 */
+ #define Q20_MDM_DATA	2	/* q20_modem=data or dataearly: and the packet data path */
+@@ -20,4 +26,11 @@ void q20_bd_init(void);				/* late_initcall, q20_modem=data */
+ void q20_bd_quiesce(void);			/* panic and restart: no write */
+ void q20_bd_proc_show(struct seq_file *m);	/* /proc/q20_modem */
+ 
++/* board-q20.c, q20_map_io() after the SMEM mapping: QNX's posted downlink buffers reserved, read only. */
++void q20_a2_map_io(void);
++#define Q20_A2_MAP_IO()	q20_a2_map_io()
++#else
++#define Q20_A2_MAP_IO()	do { } while (0)
++#endif
++
+ #endif

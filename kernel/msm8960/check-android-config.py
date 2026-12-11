@@ -249,7 +249,6 @@ FORBIDDEN_CFG = [
     ('USB_MSM_ACA', ''),
     ('USB_OTG', 'OTG role switching'),
     ('KEXEC', ''),
-    ('SND_SOC_VOICE', 'q6voice.c: voice paths through the audio DSP and the modem'),
     ('SND_SOC_MSM8960', 'the Sony machine driver (PMIC GPIO amplifiers, headset detection, AUX PCM GPIOs) does not fit the Classic'),
     ('MSM_PIL_QDSP6V4', 'loading audio DSP firmware: the DSP is the one BB10 loaded'),
 ]
@@ -271,6 +270,10 @@ TEST_AIDS = [
                                  'apr_audio_svc and the APCS IPC bit 15, the codec OSR clock branch, the codec through the sound card; '
                                  'the speaker amplifier only through its own switch, which refuses until its pin is given'),
     ('SND_SOC_Q20_CLASSIC', 'n', 'y', 'the speaker card of CONFIG_Q20_AUDIO_PLAY'),
+    ('SND_SOC_VOICE', 'n', 'y', 'q6voice.c and msm-pcm-voice.c, the CS voice of the modem through the audio DSP (patches 0125-0128): '
+                                'nothing acts without q20_audio_voice=on; with it the APR transport lets the listed MVM, CVS and CVP '
+                                'commands through, q6voice.c refuses every AFE port but 0x4000 and 0x4001, and the card gets the '
+                                'CS-Voice front end. No VoIP, no calibration memory, nothing to the modem'),
     ('Q20_IDLE', 'n', 'y', 'WFI in the idle loop after the SPM check (q20_idle=, board-q20-idle.c, patch 0092): survey reads SAW2 of both cores and '
                            'the L2 and TLMM GPIO 104; wfi lowers the hlt counter only when the SPMs are off or in clock gating. Not run on a phone yet'),
     ('Q20_TORCH', 'n', 'y', 'the torch (q20_torch=, board-q20-torch.c, patches 0097-0099, 0106): with q20_torch=on, LED class device "torch" for the '
@@ -315,8 +318,13 @@ FORBIDDEN_SYM = [
     (r'^(ehci_msm_.*|msm_hsic_.*)$', 'USB host drivers'),
     (r'^_fw_a225p5_pm4_fw_bin$', 'a225p5_pm4.fw built in: no licence allows passing it on (kgsl asks the file system for it '
                                  'when the chip id says patch level 5)'),
-    (r'^(voc_start_voice_call|voice_apr_register|dsp_open|dsp_write|apr_smd_probe|apr_tal_notify)$',
-     'q6voice.c (voice), dsp_debug.c (writes the DSP\'s NMI) or apr_tal.c (sets up smd.c channels, the modem\'s included)'),
+    (r'^(dsp_open|dsp_write|apr_smd_probe|apr_tal_notify)$',
+     'dsp_debug.c (writes the DSP\'s NMI) or apr_tal.c (sets up smd.c channels, the modem\'s included)'),
+]
+# Forbidden in the release configuration only: the test configuration has them (patches 0125-0128, q20_audio_voice=on).
+FORBIDDEN_SYM_RELEASE = [
+    (r'^(voc_start_voice_call|voice_apr_register|q20_voc_start_ok|q20_apr_voice_ops|q20_audio_voice)$',
+     'q6voice.c (voice through the audio DSP) or the voice gate of the APR transport'),
 ]
 
 
@@ -369,7 +377,7 @@ def main():
     for name, note in FORBIDDEN_CFG:
         val = cfg.get('CONFIG_' + name, 'n')
         row(FORBID, 'OK' if val == 'n' else 'enabled', 'CONFIG_%s=%s' % (name, val), note)
-    for pat, note in FORBIDDEN_SYM:
+    for pat, note in FORBIDDEN_SYM + ([] if test else FORBIDDEN_SYM_RELEASE):
         found = sorted(s for s in syms if re.match(pat, s))
         row(FORBID, 'OK' if not found else 'present', note, 'no symbol' if not found else ', '.join(found[:6]))
     # CXO vote: msm_xo.c is built in because other drivers need it (MSM_XO=y), but USB must not call it.
