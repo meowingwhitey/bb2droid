@@ -5,9 +5,11 @@
  * BlackBerry Classic (Q20): the V4L2 capture side of camera.q20.
  *
  * The test kernel's capture driver (boot words q20_cam=v4l2) offers one node per sensor:
- *   QUERYCAP.card "q20-rear"  S5K3H7, 8 MP, DRV201 lens      QUERYCAP.card "q20-front"  A2030 (MT9D015), 2 MP
+ *   QUERYCAP.card "q20-rear"  S5K3H7 or OV8835, 8 MP, DRV201 lens   QUERYCAP.card "q20-front"  A2030 (MT9D015), 2 MP
  * single-planar capture, MMAP buffers only (2..6, at least 2 queued before STREAMON, the hardware keeps two),
- * one format per node: 10-bit Bayer, MIPI RAW10 packed (fourcc 'pRAA' 'pgAA' 'pGAA' 'pBAA' carry the order),
+ * one format per node, 10-bit Bayer, the fourcc carrying the order: QCOM-packed from the PIX0/VFE path (the
+ * default: 'QR10' 'Qg10' 'QG10' 'QB10', 6 pixels per 64-bit word, lines padded to 16 bytes) or MIPI RAW10 from
+ * an RDI path ('pRAA' 'pgAA' 'pGAA' 'pBAA'); the line stride is the driver's bytesperline,
  * discrete sizes with one fixed frame interval each, controls EXPOSURE (microseconds), GAIN (1/256 x),
  * FOCUS_ABSOLUTE (lens DAC code, rear), a colour-bar test pattern and two read-only values (line time, lines
  * per frame). Timestamps are CLOCK_MONOTONIC at the start of readout. The first 3 frames after STREAMON are

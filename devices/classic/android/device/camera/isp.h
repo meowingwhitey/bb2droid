@@ -6,7 +6,8 @@
  * (no ISP on this path: the kernel writes what the CSI receiver gets). This unit turns such a frame into the
  * pictures the camera clients asked for:
  *
- *   raw Bayer (8 bit, MIPI RAW10 packed, or 10 bit in 16-bit words)
+ *   raw Bayer (8 bit, MIPI RAW10 packed, QCOM-packed 10 bit (6 pixels per 64-bit word), or 10 bit in 16-bit
+ *   words)
  *     -> black level, white balance and digital gain, sRGB tone curve: one 1024-entry table per colour
  *     -> demosaic: "quad" (each 2x2 Bayer cell gives one RGB pixel, half resolution, cheap) for preview,
  *        bilinear (every pixel, full resolution) when the output is larger than half the crop
@@ -38,6 +39,7 @@ enum q20_packing {
     Q20_RAW8,        /* one byte per pixel */
     Q20_RAW10_MIPI,  /* 4 pixels in 5 bytes: 4 high bytes, then the 2 low bits of each (MIPI CSI-2 RAW10) */
     Q20_RAW10_16,    /* one 16-bit little-endian word per pixel, value 0..1023 */
+    Q20_RAW10_QCOM,  /* 6 pixels per little-endian 64-bit word, pixel k in bits 10k+9..10k (the VFE's packing) */
 };
 
 /* One raw frame. */

@@ -24,7 +24,7 @@ ION frameworks the board does not run.
 
 Sensor writes go through one function that accepts only the registers
 and values of BB10's tables of the fitted sensor (init, modes, stream
-on/off, colour bars; BB10's sensor libraries run in an emulator), and at
+on/off, colour bars), and at
 runtime only the registers BB10 writes at runtime, in its order and
 grouping, inside its ranges: S5K3H7 0x0104, frame length (the mode's),
 0x0202/0x0203 lines up to frame length - 4, 0x0204/0x0205 gain 1x-16x;
@@ -99,8 +99,7 @@ command to run it on PLL8 whatever q20_cam= asked for.
 
 On the phone the receiver delivers frames to ISPIF RDI0, but with the
 RDI0 word of the vendor tree's reading the VFE neither interrupted nor
-wrote.  The VFE set-up now follows BB10's own RDI0 path
-(libCameraDriver_asic_AF.so): 0x6FC = 0x00010007 (bits 1:0 = 3, enable,
+wrote.  The VFE set-up now follows BB10's own RDI0 set-up: 0x6FC = 0x00010007 (bits 1:0 = 3, enable,
 CID 0, frame based) with 0x734 = 0x30000000 and 0x7A4 = 0x60000000
 (BB10's RDI1 and RDI2 words), AXI_CFG 0x80000000, REG_UPDATE 0xF,
 BUS_CFG 0x82AAA771, BUS_IO_FORMAT 0x1000, write master UB 0x217 with
@@ -150,13 +149,25 @@ line had reached the interrupt limit); a test-node grab no longer stops
 on them.  Variants ubbig (WM0 UB 0x3BF) and vfefast (the front VFE at
 the plan's rear rate).
 
+At BB10's CSI rate the pix path delivered the colour bars cleanly, in
+GRBG order (now the A2030's order).  The pix path is now the default,
+also for V4L2: the nodes then offer QCOM-packed 10-bit Bayer with the
+codes of Qualcomm's later videodev2.h, private here (QB10, QG10, Qg10,
+QR10: 6 pixels per little-endian 64-bit word, lines padded to 16 bytes);
+"echo path rdi0|rdi1" brings back MIPI RAW10 (pBAA ...) and is refused
+while a node has buffers.  The stride16 variant is gone (always 16).
+PLL2's lock is taken only after STATUS bit 0 was clear before the start
+and then held for 50 us after clock-pll.c's 50 us; a second start had
+read a lingering bit and CSI0 did not start.  The stop waits for the bit
+to clear; a CSI0 root that does not start is set up once more.
+
 Blocking DQBUF waits outside vb2 (this tree's vb2 holds its queue
 mutex across the wait).
 ---
  arch/arm/mach-msm/Kconfig                    |   22 +
  arch/arm/mach-msm/Makefile                   |    1 +
- arch/arm/mach-msm/board-q20-camera-capture.c | 5007 ++++++++++++++++++++++++++
- 3 files changed, 5030 insertions(+)
+ arch/arm/mach-msm/board-q20-camera-capture.c | 5082 ++++++++++++++++++++++++++
+ 3 files changed, 5105 insertions(+)
  create mode 100644 arch/arm/mach-msm/board-q20-camera-capture.c
 
 diff --git a/arch/arm/mach-msm/Kconfig b/arch/arm/mach-msm/Kconfig
@@ -206,10 +217,10 @@ index 0f22ea9..e7b1f4d 100644
  obj-$(CONFIG_Q20_STANDBY) += board-q20-standby.o
 diff --git a/arch/arm/mach-msm/board-q20-camera-capture.c b/arch/arm/mach-msm/board-q20-camera-capture.c
 new file mode 100644
-index 0000000..c3d3e5a
+index 0000000..b425073
 --- /dev/null
 +++ b/arch/arm/mach-msm/board-q20-camera-capture.c
-@@ -0,0 +1,5007 @@
+@@ -0,0 +1,5082 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Copyright The bb2droid Authors */
 +/*
@@ -240,8 +251,8 @@ index 0000000..c3d3e5a
 + *
 + * Sensor writes (I2C, through q20_cap_i2c_write() alone, which checks each
 + * one): the registers and values of BB10's tables of the fitted sensor
-+ * (init, mode, stream on/off, test pattern; research camera-re.md
-+ * Appendix A), and at runtime only the registers BB10 writes at runtime
++ * (init, mode, stream on/off, test pattern; the tables below), and at
++ * runtime only the registers BB10 writes at runtime
 + * (exposure, gain; DRV201 position), with values clamped to BB10's ranges
 + * (q20_cap_rt[]).  Anything else is refused and counted.
 + *
@@ -268,8 +279,8 @@ index 0000000..c3d3e5a
 + * kernel's default CMA area, only while buffers exist (preview 4 x 1.8 MiB,
 + * a still 2 x 9.6 MiB, a test-node frame 1 x 1.8..9.6 MiB).
 + *
-+ * See reports camera-v4l2-interface.md (the HAL contract) and
-+ * camera-capture.md (design, register inventory, phone test).
++ * The camera HAL uses the node through V4L2 alone; /proc/q20_cam_cap
++ * serves the tests on the phone.
 + */
 +#include <linux/kernel.h>
 +#include <linux/init.h>
@@ -316,8 +327,8 @@ index 0000000..c3d3e5a
 +#include "board-q20-camera.h"
 +
 +/* ======================================================================== */
-+/* Sensor register tables (BB10's, from its sensor libraries run in an      */
-+/* emulator: research camera-re.md Appendix A, tables/<sensor>.csv)         */
++/* Sensor register tables: the values BB10 writes to the fitted sensor      */
++/* (init, modes, stream on/off, test pattern)                               */
 +/* ======================================================================== */
 +
 +enum { Q20_CAP_K_END, Q20_CAP_K_W8, Q20_CAP_K_W16, Q20_CAP_K_V8, Q20_CAP_K_WAIT };
@@ -934,8 +945,8 @@ index 0000000..c3d3e5a
 +};
 +
 +/*
-+ * Registers BB10 writes at runtime, with BB10's range (research
-+ * camera-re/runtime-controls.md).  q20_cap_i2c_write() accepts a value
++ * Registers BB10 writes at runtime, with BB10's range.
++ * q20_cap_i2c_write() accepts a value
 + * outside the tables only for these, and only inside [min, max].
 + */
 +struct q20_cap_rt {
@@ -989,8 +1000,8 @@ index 0000000..c3d3e5a
 +};
 +
 +/*
-+ * BB10's runtime limits (research camera-re/runtime-controls.md, its sensor
-+ * libraries run in an emulator).  The frame rate stays the mode's: the
++ * BB10's runtime limits.
++ * The frame rate stays the mode's: the
 + * frame length written is the mode table's, so the exposure is clamped to
 + * it minus BB10's margin (S5K3H7 4, OV8835 14, A2030 0).
 + */
@@ -1031,6 +1042,16 @@ index 0000000..c3d3e5a
 +#define Q20_CAP_FMT_SGBRG10P	v4l2_fourcc('p', 'G', 'A', 'A')
 +#define Q20_CAP_FMT_SGRBG10P	v4l2_fourcc('p', 'g', 'A', 'A')
 +#define Q20_CAP_FMT_SRGGB10P	v4l2_fourcc('p', 'R', 'A', 'A')
++/*
++ * QCOM-packed 10-bit Bayer (the CAMIF raw output of the pix path): 6 pixels
++ * in each little-endian 64-bit word, pixel k in bits 10k+9..10k, bits 63..60
++ * zero; lines padded to 16 bytes.  The codes of Qualcomm's later
++ * videodev2.h (V4L2_PIX_FMT_QBGGR10 ...); private to this driver here.
++ */
++#define Q20_CAP_FMT_QBGGR10	v4l2_fourcc('Q', 'B', '1', '0')
++#define Q20_CAP_FMT_QGBRG10	v4l2_fourcc('Q', 'G', '1', '0')
++#define Q20_CAP_FMT_QGRBG10	v4l2_fourcc('Q', 'g', '1', '0')
++#define Q20_CAP_FMT_QRGGB10	v4l2_fourcc('Q', 'R', '1', '0')
 +
 +/* Modes: line length (pixel clocks), frame length (lines), exposure (lines) as the tables write them */
 +static const struct q20_cap_mode q20_cap_s5k3h7_modes[] = {
@@ -1076,7 +1097,7 @@ index 0000000..c3d3e5a
 +
 +static const struct q20_cap_sensor q20_cap_a2030 = {
 +	.name = "A2030", .cam = Q20_CAM_FRONT, .kind = Q20_CAM_SENSOR_A2030,
-+	.addr = Q20_CAP_A2030, .fourcc = Q20_CAP_FMT_SGBRG10P, .vt_pix_hz = 95000000,
++	.addr = Q20_CAP_A2030, .fourcc = Q20_CAP_FMT_SGRBG10P,	/* GRBG: colour bars on the phone */ .vt_pix_hz = 95000000,
 +	.phy = 1, .csid = 1, .lanes = 1, .settle = 14,
 +	.csid_core = 0x10003F90, .phy_pwr = 0x07,
 +	.init = Q20_CAP_TAB(q20_cap_a2030_init),
@@ -1841,7 +1862,7 @@ index 0000000..c3d3e5a
 +#define VFE_WM0_PING		0x050
 +#define VFE_WM0_PONG		0x054
 +#define VFE_WM0_UB		0x058
-+#define VFE_BUS_WR_SKIP		0x048	/* BB10 HAL_vfe_bus_wr_skip_cfg: 0 */
++#define VFE_BUS_WR_SKIP		0x048	/* BB10 writes 0 */
 +#define VFE_WM0_IMAGE_SIZE	0x05C
 +#define VFE_WM0_BUF_CFG		0x060
 +#define VFE_PINGPONG		0x180
@@ -1961,20 +1982,20 @@ index 0000000..c3d3e5a
 +static bool q20_cap_rdi_reg_forced;
 +
 +/*
-+ * Variants for the phone test after night5c (ISPIF RDI0 gets frames, the VFE
++ * Variants for the phone test of the first set-up (ISPIF RDI0 gets frames, the VFE
 + * raises no interrupt and writes nothing): "echo var <name> 0|1"; cat
 + * /proc/q20_cam_cap lists them.  The defaults follow BB10's own RDI0 set-up
-+ * (libCameraDriver_asic_AF.so, notes research/camera-re/kernel/bb10-vfe-rdi.txt);
-+ * each one turned off gives night5c's value.  All write only VFE or ISPIF
++ * (BB10's register values);
++ * each one turned off gives the first set-up's value.  All write only VFE or ISPIF
 + * registers, or set the trigger type of the VFE interrupt line.
 + */
 +enum {
 +	Q20_VAR_DUMP,		/* register dump 300 ms after the start (reads only) */
 +	Q20_VAR_IRQEDGE,	/* VFE interrupt rising edge, as msm_vfe32.c requests it (else level) */
 +	Q20_VAR_BB10RDI,	/* 0x6FC = 0x10007 (b1:0 = 3, enable, CID 0, frame based), 0x734 = 0x30000000,
-+				 * 0x7A4 = 0x60000000 (BB10 HAL_vfe_rdi_v2_config); else night5c's RDI0 word */
-+	Q20_VAR_AXICFG,		/* AXI_CFG 0x600 = 0x80000000 (BB10 HAL_vfe_wm_image_size_config; vfe32_start_common) */
-+	Q20_VAR_REGALL,		/* REG_UPDATE 0xF (BB10 DAL_vfe_start, camera_v2) instead of 0x2 */
++				 * 0x7A4 = 0x60000000 (BB10's words); else the first set-up's RDI0 word */
++	Q20_VAR_AXICFG,		/* AXI_CFG 0x600 = 0x80000000 (BB10; vfe32_start_common) */
++	Q20_VAR_REGALL,		/* REG_UPDATE 0xF (BB10, camera_v2) instead of 0x2 */
 +	Q20_VAR_BB10BUS,	/* 0x048 = 0, BUS_CFG 0x82AAA771, BUS_IO_FORMAT 0x1000, 0x188/0x18C = 1 (BB10) */
 +	Q20_VAR_BB10WM,		/* WM0 UB 0x217, IMAGE_SIZE written, BUFFER_CFG burst 1 (BB10) */
 +	Q20_VAR_ISPIFFIRST,	/* ISPIF RDI0 go before the VFE set-up (BB10's order) */
@@ -1983,9 +2004,8 @@ index 0000000..c3d3e5a
 +	Q20_VAR_ISPIFCTRL,	/* ISPIF CTRL (0x08) = 0x40 after the RDI0 set-up (msm_ispif.c:291; BB10 never) */
 +	Q20_VAR_WMLINE,		/* WM0 and RDI0 line based instead of frame based */
 +	Q20_VAR_INTFCMD1,	/* ISPIF INTF_CMD_1 (0x30) = 0x0000FFFF with every go and stop, as BB10 */
-+	Q20_VAR_BB10RST,	/* ISPIF RST_CMD 0x1FF (BB10 HAL_ispif_reset) instead of the interface's strobes */
++	Q20_VAR_BB10RST,	/* ISPIF RST_CMD 0x1FF (BB10) instead of the interface's strobes */
 +	Q20_VAR_WMDUMP,		/* WM0 and CAMIF registers read 5 ms after the sensor starts (reads only) */
-+	Q20_VAR_STRIDE16,	/* pix: line stride a multiple of 16 bytes (the WM writes 128-bit units): 2160, else 2152 */
 +	Q20_VAR_BURST2,		/* WM0 burst length 2 (camera_v2) instead of BB10's 1 */
 +	Q20_VAR_PIXFRAME,	/* pix: WM0 frame based instead of BB10's line based */
 +	Q20_VAR_SKIP0,		/* pix: CAMIF skip patterns 0 instead of BB10's 0xFFFFFFFF */
@@ -1995,23 +2015,23 @@ index 0000000..c3d3e5a
 +};
 +static const char * const q20_cap_var_name[Q20_VAR_N] = {
 +	"dump", "irqedge", "bb10rdi", "axicfg", "regall", "bb10bus", "bb10wm", "ispiffirst", "comp", "camif",
-+	"ispifctrl", "wmline", "intfcmd1", "bb10rst", "wmdump", "stride16", "burst2", "pixframe", "skip0", "ubbig", "vfefast",
++	"ispifctrl", "wmline", "intfcmd1", "bb10rst", "wmdump", "burst2", "pixframe", "skip0", "ubbig", "vfefast",
 +};
 +static unsigned long q20_cap_var = BIT(Q20_VAR_DUMP) | BIT(Q20_VAR_IRQEDGE) | BIT(Q20_VAR_BB10RDI) |
 +	BIT(Q20_VAR_AXICFG) | BIT(Q20_VAR_REGALL) | BIT(Q20_VAR_BB10BUS) | BIT(Q20_VAR_BB10WM) |
-+	BIT(Q20_VAR_ISPIFFIRST) | BIT(Q20_VAR_INTFCMD1) | BIT(Q20_VAR_WMDUMP) | BIT(Q20_VAR_STRIDE16);
++	BIT(Q20_VAR_ISPIFFIRST) | BIT(Q20_VAR_INTFCMD1) | BIT(Q20_VAR_WMDUMP);
 +#define Q20_VAR(v)	test_bit(Q20_VAR_##v, &q20_cap_var)
 +static bool q20_cap_camif_on;
 +
 +/*
 + * The ISPIF interface and VFE input a start uses ("echo path rdi0|rdi1|pix").
-+ * night5d: with RDI0 ISPIF counts frames, the VFE never applies the RDI0
++ * On the phone, with RDI0 ISPIF counts frames, the VFE never applies the RDI0
 + * register update.  RDI1 is the same kind of path on the second interface;
 + * pix is the path BB10's own viewfinder uses (ISPIF PIX0 -> CAMIF), here
 + * with the CAMIF raw output (camera_v2 msm_vfe32_cfg_camif) to write
 + * master 0, QCOM-packed (6 pixels in 64 bits).  Register fields:
 + * csi2.0 msm_ispif_hwreg.h, msm_ispif.c msm_ispif_intf_cmd (VC0 of each
-+ * interface), BB10 HAL_ispif_intf_cfg.
++ * interface), BB10's values.
 + */
 +enum { Q20_PATH_RDI0, Q20_PATH_RDI1, Q20_PATH_PIX0, Q20_PATH_N };
 +static const struct q20_cap_ifc {
@@ -2030,13 +2050,13 @@ index 0000000..c3d3e5a
 +	{ "RDI1", 0x00003001, 12, 0x03C, 24, 0x064, 0x114, 0x10C, 0x00492000, BIT(25), 0, BIT(27), 0xC0 },
 +	{ "PIX0", 0x00000019,  0, 0x010,  0, 0x024, 0x108, 0x100, 0x00000249, BIT(12), BIT(0) | BIT(5), 0, 0x60 },
 +};
-+static int q20_cap_path;		/* for the next start */
++static int q20_cap_path = Q20_PATH_PIX0;	/* for the next start (pix: the path that delivered frames on the phone) */
 +static int q20_cap_path_now;		/* of the running one */
 +#define Q20_IFC			(&q20_cap_ifcs[q20_cap_path_now])
 +#define ISPIF_GO(i)		((0xFFFFFFFFu & ~(3u << (i)->cmd_shift)) | (1u << (i)->cmd_shift))
 +#define ISPIF_HALT(i)		((0xFFFFFFFFu & ~(3u << (i)->cmd_shift)) | (2u << (i)->cmd_shift))
 +#define ISPIF_INTF_CMD_1	0x030
-+#define VFE_CAMIF_EFS		0x1E8	/* BB10 HAL_vfe_camif_config writes 0 */
++#define VFE_CAMIF_EFS		0x1E8	/* BB10 writes 0 */
 +#define VFE_CAMIF_FRAME		0x1EC
 +#define VFE_CAMIF_PIXELS	0x1F0
 +#define VFE_CAMIF_LINES		0x1F4
@@ -2064,7 +2084,7 @@ index 0000000..c3d3e5a
 + * CSID CID 0 decode: the RDI paths take the payload bytes (8-bit decode,
 + * 0x13: the write master stores the MIPI-packed lines); the CAMIF needs real
 + * 10-bit pixels, so the pix path uses BB10's viewfinder value 0x21 (10-bit
-+ * decode).  night5f ran the pix path with 0x13: the CAMIF then saw 2015
++ * decode).  A phone test ran the pix path with 0x13: the CAMIF then saw 2015
 + * one-byte "pixels" per 1612-pixel line.  "echo csid df8|df10|bb10" forces
 + * a value, "echo csid auto" goes back to this choice.
 + */
@@ -2080,7 +2100,40 @@ index 0000000..c3d3e5a
 +/* QCOM-packed RAW10 of the CAMIF raw output: 6 pixels per 64-bit word */
 +static u32 q20_cap_stride_qcom(u32 width)
 +{
-+	return Q20_VAR(STRIDE16) ? ALIGN(DIV_ROUND_UP(width, 6) * 8, 16) : DIV_ROUND_UP(width, 6) * 8;
++	return ALIGN(DIV_ROUND_UP(width, 6) * 8, 16);	/* the write master stores 128-bit units */
++}
++
++/* The layout V4L2 and the test node use: QCOM-packed on the pix path, MIPI RAW10 on the RDI paths */
++static bool q20_cap_qcom(void)
++{
++	return q20_cap_path == Q20_PATH_PIX0;
++}
++
++static u32 q20_cap_mode_stride(const struct q20_cap_mode *m)
++{
++	return q20_cap_qcom() ? q20_cap_stride_qcom(m->width) : q20_cap_stride(m->width);
++}
++
++static u32 q20_cap_mode_size(const struct q20_cap_mode *m)
++{
++	return q20_cap_mode_stride(m) * m->height;
++}
++
++/* the node's Bayer order (kept as the MIPI code) in the layout of the current path */
++static u32 q20_cap_fourcc_now(u32 mipi)
++{
++	if (!q20_cap_qcom())
++		return mipi;
++	switch (mipi) {
++	case Q20_CAP_FMT_SBGGR10P:
++		return Q20_CAP_FMT_QBGGR10;
++	case Q20_CAP_FMT_SGBRG10P:
++		return Q20_CAP_FMT_QGBRG10;
++	case Q20_CAP_FMT_SGRBG10P:
++		return Q20_CAP_FMT_QGRBG10;
++	default:
++		return Q20_CAP_FMT_QRGGB10;
++	}
 +}
 +static u32 q20_cap_ispif_ctrl_found;
 +static bool q20_cap_ispif_ctrl_set;
@@ -2183,11 +2236,13 @@ index 0000000..c3d3e5a
 + * BB10's (L 29, M 17, N 27: 800 MHz from PXO).  Only MODE is written,
 + * clock-pll.c's order.  Otherwise the stream runs on the pll8 plan.
 + */
++#define Q20_PLL2_LOCK	(BIT(0) | BIT(16))
++
 +static int q20_cap_pll2_on(char *why, size_t len)
 +{
 +	u32 mode = mm_r(MM_PLL2_MODE), l = mm_r(MM_PLL2_L), m = mm_r(MM_PLL2_M), n = mm_r(MM_PLL2_N);
 +	u32 cfg = mm_r(MM_PLL2_CONFIG);
-+	int i;
++	int i, held, stale;
 +
 +	q20_cap_found.pll2_started = false;
 +	if (mode & 0xF) {
@@ -2201,47 +2256,66 @@ index 0000000..c3d3e5a
 +		return -EINVAL;
 +	}
 +	/*
-+	 * clock-pll.c's order (bypass off, 10 us, out of reset, output on), but
-+	 * the output only after the lock shows in STATUS, at most 5 ms;
-+	 * otherwise PLL2 goes back off.  Lock = bit 0: on the phone (night5c)
-+	 * STATUS went 0x0 -> 0x1 after the reset release and never set bit 16,
-+	 * and it was still 0x0 160 us after the release (night5b), so bit 0 is
-+	 * a delayed lock signal, not the reset state.  PLL8 reads 0x00010001
-+	 * (bit 16 is the vote-active bit of the voted PLLs).  Bit 16 is
-+	 * accepted as well.
++	 * clock-pll.c's order (bypass off, 10 us, out of reset, output on) and
++	 * its 50 us lock time, then the lock in STATUS (bit 0 on the phone; bit
++	 * 16, the vote-active bit of the voted PLLs, is accepted too), held for
++	 * 50 us in a row, at most 5 ms; checked again after the output is on.
++	 * On the phone a second start read bit 0 set 3 us after the reset release and
++	 * clear after the output went on; CSI0 (an M/N root on PLL2) then did not
++	 * start.  The bit is waited for to be clear before the start (it can
++	 * linger), and a single reading of it is not taken as the lock.
 +	 */
-+	q20_cap_crumb("PLL2: bypass off, out of reset (MODE 0x%x STATUS 0x%x)", mode, mm_r(MM_PLL2_STATUS));
++	for (i = 0; i < 2000 && (mm_r(MM_PLL2_STATUS) & Q20_PLL2_LOCK); i++)
++		udelay(1);
++	stale = i;
++	q20_cap_crumb("PLL2: bypass off, out of reset (MODE 0x%x STATUS 0x%x, lock bit clear after %d us)", mode,
++		      mm_r(MM_PLL2_STATUS), stale);
 +	mm_w(mode | BIT(1), MM_PLL2_MODE);
 +	udelay(10);
 +	mm_w(mode | BIT(1) | BIT(2), MM_PLL2_MODE);
-+	for (i = 0; i < 5000; i++) {
-+		if (mm_r(MM_PLL2_STATUS) & (BIT(0) | BIT(16)))
-+			break;
++	udelay(50);
++	for (i = 0, held = 0; i < 5000 && held < 50; i++) {
++		held = (mm_r(MM_PLL2_STATUS) & Q20_PLL2_LOCK) ? held + 1 : 0;
 +		udelay(1);
 +	}
-+	if (i == 5000) {
++	if (held < 50) {
 +		u32 st = mm_r(MM_PLL2_STATUS);
 +
 +		mm_w(mode, MM_PLL2_MODE);
-+		snprintf(why, len, "PLL2 not locked 5 ms after its reset release (STATUS 0x%x): stopped, MODE 0x%x",
++		snprintf(why, len, "PLL2 not locked (held 50 us) 5 ms after its reset release (STATUS 0x%x): stopped, MODE 0x%x",
 +			 st, mm_r(MM_PLL2_MODE));
 +		return -ETIMEDOUT;
 +	}
-+	udelay(10);
++	if (stale >= 2000)
++		udelay(200);	/* the bit never cleared: it says nothing; 4x clock-pll.c's lock time */
 +	mm_w(mode | 7, MM_PLL2_MODE);
++	udelay(10);
++	if (!(mm_r(MM_PLL2_STATUS) & Q20_PLL2_LOCK)) {
++		u32 st = mm_r(MM_PLL2_STATUS);
++
++		mm_w(mode, MM_PLL2_MODE);
++		snprintf(why, len, "PLL2 lost its lock when its output went on (STATUS 0x%x): stopped", st);
++		return -EIO;
++	}
 +	q20_cap_found.pll2_started = true;
-+	q20_cap_note("PLL2 started (L 29 M 17 N 27 CONFIG 0x%x as found): locked after %d us, MODE 0x%x STATUS 0x%x",
-+		     cfg, i, mm_r(MM_PLL2_MODE), mm_r(MM_PLL2_STATUS));
++	q20_cap_note("PLL2 started (L 29 M 17 N 27 CONFIG 0x%x as found): locked and held 50 us after %d us, MODE 0x%x STATUS 0x%x",
++		     cfg, 50 + i, mm_r(MM_PLL2_MODE), mm_r(MM_PLL2_STATUS));
 +	return 0;
 +}
 +
 +static void q20_cap_pll2_off(void)
 +{
++	int i;
++
 +	if (!q20_cap_found.pll2_started)
 +		return;
 +	mm_clr(MM_PLL2_MODE, 0xF);
 +	q20_cap_found.pll2_started = false;
-+	q20_cap_note("PLL2 stopped: MODE 0x%x", mm_r(MM_PLL2_MODE));
++	/* the lock bit lingers after the stop; the next start waits for it too */
++	for (i = 0; i < 2000 && (mm_r(MM_PLL2_STATUS) & Q20_PLL2_LOCK); i++)
++		udelay(1);
++	q20_cap_note("PLL2 stopped: MODE 0x%x, STATUS 0x%x (lock bit clear after %d us)", mm_r(MM_PLL2_MODE),
++		     mm_r(MM_PLL2_STATUS), i);
 +}
 +
 +/* footswitch-8x60.c's enable, with the VFE core, AHB and AXI clocks running */
@@ -2451,7 +2525,7 @@ index 0000000..c3d3e5a
 +	vcam = Q20_VAR(VFEFAST) ? Q20_CAM_REAR : s->cam;
 +	if (!p->pll2 && s->cam == Q20_CAM_FRONT) {
 +		/*
-+		 * night5g: at 85.33 MHz the CSID lost 2 of every 27 bytes of the A2030's
++		 * On the phone, at 85.33 MHz the CSID lost 2 of every 27 bytes of the A2030's
 +		 * single lane (tools/camera-probe/mipi-phase.py); BB10 runs CSI at 177.78
 +		 * MHz (pll2).
 +		 */
@@ -2519,7 +2593,22 @@ index 0000000..c3d3e5a
 +		mm_set(q20_cap_csi_clk[0].cc, CC_BRANCH);
 +		q20_cap_found.csi0_on = true;
 +		if (!q20_cap_runs(MM_VEC_B, q20_cap_csi_clk[0].halt_core)) {
-+			snprintf(why, sizeof(why), "CSI0 clock does not run (VEC_B 0x%x)", mm_r(MM_VEC_B));
++			/* Seen once on the phone after a PLL2 restart; the root is set up again, once */
++			q20_cap_crumb("clocks: CSI0 does not run (VEC_B 0x%x, PLL2 MODE 0x%x STATUS 0x%x): its root again",
++				      mm_r(MM_VEC_B), mm_r(MM_PLL2_MODE), mm_r(MM_PLL2_STATUS));
++			mm_clr(q20_cap_csi_clk[0].cc, CC_BRANCH);
++			mm_clr(q20_cap_csi_clk[0].cc, CC_ROOT);
++			mm_clr(q20_cap_csi_clk[0].cc, CC_MND);
++			udelay(10);
++			q20_cap_rcg_rate(q20_cap_csi_clk[0].cc, q20_cap_csi_clk[0].md, q20_cap_csi_clk[0].ns,
++					 p->csi_md, p->csi_ns, false);
++			mm_set(q20_cap_csi_clk[0].cc, CC_MND);
++			mm_set(q20_cap_csi_clk[0].cc, CC_ROOT);
++			mm_set(q20_cap_csi_clk[0].cc, CC_BRANCH);
++		}
++		if (!q20_cap_runs(MM_VEC_B, q20_cap_csi_clk[0].halt_core)) {
++			snprintf(why, sizeof(why), "CSI0 clock does not run (VEC_B 0x%x, CC 0x%x, PLL2 MODE 0x%x STATUS 0x%x)",
++				 mm_r(MM_VEC_B), mm_r(q20_cap_csi_clk[0].cc), mm_r(MM_PLL2_MODE), mm_r(MM_PLL2_STATUS));
 +			goto fail;
 +		}
 +	}
@@ -2678,7 +2767,7 @@ index 0000000..c3d3e5a
 +	return DIV_ROUND_UP(s->settle * q20_cap_plans[q20_cap_plan_now].timer_khz, 177780);
 +}
 +
-+/* BB10's CSID start (CameraMIPICSI2HAL_Start), with the CID 0 configuration chosen above */
++/* The CSID start as BB10 does it, with the CID 0 configuration chosen above */
 +static void q20_cap_csid_on(const struct q20_cap_sensor *s)
 +{
 +	void __iomem *b = q20_cap.csid[s->csid];
@@ -2777,10 +2866,6 @@ index 0000000..c3d3e5a
 +	char why[220];
 +	int rc, i;
 +
-+	if (q20_cap.user != Q20_CAP_GRAB && q20_cap_path == Q20_PATH_PIX0) {
-+		snprintf(why, sizeof(why), "path pix (QCOM-packed CAMIF raw) is for the test node only; echo path rdi0");
-+		goto refused;
-+	}
 +	if (!q20_cap_ready(Q20_BLK_CSID, s->csid, why, sizeof(why)))
 +		goto refused;
 +	q20_cap_crumb("CSID%d: reset, core 0x%08x, CID0 RAW10, cfg 0x%02x", s->csid, s->csid_core, q20_cap_cid_now());
@@ -2831,7 +2916,7 @@ index 0000000..c3d3e5a
 +		     s->csid, s->csid_core, q20_cap_cid_now(), s->phy, q20_cap_settle(s), ifc->name, st);
 +
 +	if (Q20_VAR(ISPIFFIRST)) {
-+		/* BB10: DAL_vfe_ispif_intf_start before DAL_vfe_start */
++		/* BB10's order: the ISPIF interface starts before the VFE */
 +		q20_cap_crumb("ISPIF: %s go 0x%08x at the next frame boundary (before the VFE set-up)", ifc->name,
 +			      ISPIF_GO(ifc));
 +		q20_cap_ispif_cmd(ISPIF_GO(ifc));
@@ -2854,7 +2939,7 @@ index 0000000..c3d3e5a
 +	}
 +	if (q20_cap_path_now == Q20_PATH_PIX0) {
 +		/* camera_v2 msm_vfe32_cfg_camif / update_camif_state: the whole frame, CAMIF raw out (b7), no pipeline */
-+		/* BB10 raw snapshot (HAL_vfe_camif_config, replayed for 1612x1208) */
++		/* BB10's raw snapshot set-up, for 1612x1208 */
 +		vfe_w(0x14, VFE_MODULE_CFG);
 +		vfe_w(0, VFE_CFG);
 +		vfe_w(0, VFE_CAMIF_EFS);
@@ -2873,7 +2958,7 @@ index 0000000..c3d3e5a
 +	}
 +	vfe_w(Q20_VAR(COMP) ? 0x1 : 0, VFE_IRQ_COMP_MASK);
 +	if (q20_cap_path_now == Q20_PATH_RDI1) {
-+		/* BB10 HAL_vfe_rdi_v2_config: RDI1 word at 0x734, its frame-based bit 17 in 0x6FC */
++		/* BB10's RDI words: RDI1 word at 0x734, its frame-based bit 17 in 0x6FC */
 +		vfe_w(0x00000003 | (Q20_VAR(WMLINE) ? 0 : BIT(17) | BIT(18)), VFE_PIXEL_IF_CFG);
 +		vfe_w(0x30000004, VFE33_RDI0_CFG);					/* CID 0, on */
 +		vfe_w(0x60000000, VFE_RDI2_CFG);
@@ -2905,7 +2990,7 @@ index 0000000..c3d3e5a
 +		vfe_w((u32)a0, VFE_WM0_PING);
 +		vfe_w((u32)a1, VFE_WM0_PONG);
 +		if (Q20_VAR(BB10WM)) {
-+			/* HAL_vfe_wm_image_size_config: 16-byte units per line - 1; row increment in 8 bytes; burst 1 */
++			/* WM image size: 16-byte units per line - 1; row increment in 8 bytes; burst 1 */
 +			vfe_w(Q20_VAR(UBBIG) ? 0x000003BF : 0x00000217, VFE_WM0_UB);
 +			vfe_w((dw - 1) << 16 | h1, VFE_WM0_IMAGE_SIZE);
 +			vfe_w(((stride + 7) >> 3) << 16 | h1 << 4 | (Q20_VAR(BURST2) ? 2 : 1), VFE_WM0_BUF_CFG);
@@ -2913,7 +2998,7 @@ index 0000000..c3d3e5a
 +			vfe_w(1, VFE_BUS_PM_0);
 +		} else {
 +			vfe_w(0x000000C1, VFE_WM0_UB);
-+			if (q20_cap_wm_line())	/* camera_v2 msm_vfe32_axi_cfg_wm_reg, line based (night5f missed it for pix) */
++			if (q20_cap_wm_line())	/* camera_v2 msm_vfe32_axi_cfg_wm_reg, line based (the first pix test missed it) */
 +				vfe_w(((wpl + 1) / 2 - 1) << 16 | h1, VFE_WM0_IMAGE_SIZE);
 +			vfe_w(((stride + 7) >> 3) << 16 | h1 << 4 | (Q20_VAR(BURST2) || !Q20_VAR(BB10WM) ? 2 : 1),
 +			      VFE_WM0_BUF_CFG);
@@ -3125,7 +3210,7 @@ index 0000000..c3d3e5a
 +	if (s1 & (VFE_S1_WM_OVERFLOW | VFE_S1_AXI_ERROR | VFE_S1_VIOLATION | VFE_S1_CAMIF_ERROR)) {
 +		q20_cap.overflows++;
 +		/*
-+		 * night5g: one overflow per line (WM0 overflow and CAMIF error at the
++		 * On the phone, one overflow per line (WM0 overflow and CAMIF error at the
 +		 * same time) reached the interrupt limit.  After 16 in a start their
 +		 * mask bits go off (the status is still read at the end); the frame
 +		 * interrupts stay on.
@@ -3748,7 +3833,7 @@ index 0000000..c3d3e5a
 +
 +	*nbufs = clamp_t(unsigned int, *nbufs, Q20_CAP_BUFS_MIN, Q20_CAP_BUFS_MAX);
 +	*nplanes = 1;
-+	sizes[0] = q20_cap_size(&n->s->modes[n->mode]);
++	sizes[0] = q20_cap_mode_size(&n->s->modes[n->mode]);
 +	alloc_ctxs[0] = NULL;
 +	return 0;
 +}
@@ -3766,7 +3851,7 @@ index 0000000..c3d3e5a
 +static int q20_cap_buf_prepare(struct vb2_buffer *vb)
 +{
 +	struct q20_cap_node *n = q20_cap_vb_node(vb);
-+	u32 size = q20_cap_size(&n->s->modes[n->mode]);
++	u32 size = q20_cap_mode_size(&n->s->modes[n->mode]);
 +	struct q20_cap_mem *m = q20_cap_vb_mem(vb);
 +
 +	if (vb2_plane_size(vb, 0) < size || !m)
@@ -3902,8 +3987,9 @@ index 0000000..c3d3e5a
 +	if (f->index != 0 || f->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
 +		return -EINVAL;
 +	f->flags = 0;
-+	f->pixelformat = n->fourcc;
-+	strlcpy(f->description, "10-bit Bayer, MIPI RAW10 packed", sizeof(f->description));
++	f->pixelformat = q20_cap_fourcc_now(n->fourcc);
++	strlcpy(f->description, q20_cap_qcom() ? "10-bit Bayer, QCOM packed" : "10-bit Bayer, MIPI RAW10 packed",
++		sizeof(f->description));
 +	return 0;
 +}
 +
@@ -3913,10 +3999,10 @@ index 0000000..c3d3e5a
 +
 +	p->width = m->width;
 +	p->height = m->height;
-+	p->pixelformat = n->fourcc;
++	p->pixelformat = q20_cap_fourcc_now(n->fourcc);
 +	p->field = V4L2_FIELD_NONE;
-+	p->bytesperline = q20_cap_stride(m->width);
-+	p->sizeimage = q20_cap_size(m);
++	p->bytesperline = q20_cap_mode_stride(m);
++	p->sizeimage = q20_cap_mode_size(m);
 +	p->colorspace = V4L2_COLORSPACE_SRGB;
 +	p->priv = 0;
 +}
@@ -3983,7 +4069,7 @@ index 0000000..c3d3e5a
 +{
 +	struct q20_cap_node *n = q20_cap_file_node(file);
 +
-+	if (fs->pixel_format != n->fourcc || fs->index >= n->s->nmodes)
++	if (fs->pixel_format != q20_cap_fourcc_now(n->fourcc) || fs->index >= n->s->nmodes)
 +		return -EINVAL;
 +	fs->type = V4L2_FRMSIZE_TYPE_DISCRETE;
 +	fs->discrete.width = n->s->modes[fs->index].width;
@@ -4006,7 +4092,7 @@ index 0000000..c3d3e5a
 +	struct q20_cap_node *n = q20_cap_file_node(file);
 +	int i;
 +
-+	if (fi->pixel_format != n->fourcc || fi->index != 0)
++	if (fi->pixel_format != q20_cap_fourcc_now(n->fourcc) || fi->index != 0)
 +		return -EINVAL;
 +	for (i = 0; i < n->s->nmodes; i++)
 +		if (n->s->modes[i].width == fi->width && n->s->modes[i].height == fi->height)
@@ -4518,8 +4604,8 @@ index 0000000..c3d3e5a
 +	m = &s->modes[mode];
 +	if (rc)
 +		goto out;
-+	q20_cap.grab_qcom = q20_cap_path == Q20_PATH_PIX0;
-+	q20_cap.grab_stride = q20_cap.grab_qcom ? q20_cap_stride_qcom(m->width) : q20_cap_stride(m->width);
++	q20_cap.grab_qcom = q20_cap_qcom();
++	q20_cap.grab_stride = q20_cap_mode_stride(m);
 +	q20_cap.grab_bytes = q20_cap.grab_stride * m->height;
 +	q20_cap.grab = q20_cap_mem_alloc(q20_cap.grab_bytes);
 +	if (!q20_cap.grab) {
@@ -4904,8 +4990,8 @@ index 0000000..c3d3e5a
 +		/* the ISPIF interface and VFE input of the next start */
 +		for (i = 0; i < Q20_PATH_N; i++)
 +			if (!strcasecmp(w[1], q20_cap_ifcs[i].name) || (i == Q20_PATH_PIX0 && !strcmp(w[1], "pix"))) {
-+				if (q20_cap.running)
-+					return -EBUSY;
++				if (q20_cap.running || q20_cap.node[0].q.num_buffers || q20_cap.node[1].q.num_buffers)
++					return -EBUSY;	/* the frame layout of allocated buffers would change */
 +				q20_cap_path = i;
 +				return 0;
 +			}
@@ -5008,7 +5094,7 @@ index 0000000..c3d3e5a
 +			   q20_cap_sens[q20_cap.grab_cam]->name, md->width, md->height,
 +			   q20_cap.grab_stride, q20_cap.grab_bytes,
 +			   q20_cap.grab_qcom ? "packing qcom10 (path pix)" : "packing mipi10",
-+			   (const char *)&q20_cap.node[q20_cap.grab_cam].fourcc,
++			   (const char *)&q20_cap.node[q20_cap.grab_cam].fourcc,	/* the Bayer order (MIPI code) */
 +			   q20_cap.grab_bars ? " colour bars" : "");
 +	} else {
 +		seq_puts(m, "frame: none\n");

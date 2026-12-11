@@ -16,9 +16,32 @@
 
 #include "fake_v4l2.h"
 
-#ifndef V4L2_PIX_FMT_SGBRG10P
-#define V4L2_PIX_FMT_SGBRG10P v4l2_fourcc('p', 'G', 'A', 'A')
-#endif
+/* The two layouts the driver can report: QCOM-packed (PIX0/VFE path, the default) and MIPI RAW10 (RDI). */
+static const struct {
+    uint32_t fourcc;
+    int qcom;
+    uint8_t cfa[2][2]; /* colour at (x & 1, y & 1): 0 R, 1 G, 2 B; [y][x] */
+} k_fmts[] = {
+    {FAKE_FMT_QBGGR10, 1, {{2, 1}, {1, 0}}}, {FAKE_FMT_QGBRG10, 1, {{1, 2}, {0, 1}}},
+    {FAKE_FMT_QGRBG10, 1, {{1, 0}, {2, 1}}}, {FAKE_FMT_QRGGB10, 1, {{0, 1}, {1, 2}}},
+    {FAKE_FMT_SBGGR10P, 0, {{2, 1}, {1, 0}}}, {FAKE_FMT_SGBRG10P, 0, {{1, 2}, {0, 1}}},
+    {FAKE_FMT_SGRBG10P, 0, {{1, 0}, {2, 1}}}, {FAKE_FMT_SRGGB10P, 0, {{0, 1}, {1, 2}}},
+};
+
+static int fmt_index(uint32_t fourcc)
+{
+    unsigned i;
+
+    for (i = 0; i < sizeof(k_fmts) / sizeof(k_fmts[0]); i++)
+        if (k_fmts[i].fourcc == fourcc)
+            return (int)i;
+    return 0;
+}
+
+static int stride_of(uint32_t fourcc, int w)
+{
+    return k_fmts[fmt_index(fourcc)].qcom ? ((w + 5) / 6 * 8 + 15) & ~15 : (((w * 10 + 7) / 8) + 7) & ~7;
+}
 
 #define OFFSET_STEP 0x1000000
 #define MAX_BUF 6
@@ -94,7 +117,7 @@ void fake_reset(int rear_present, int front_present, struct fake_cam **rear, str
         struct fake_cam *c = &g_nodes[i].cam;
         g_nodes[i].owner = -1;
         c->index = i;
-        c->fourcc = V4L2_PIX_FMT_SGBRG10P;
+        c->fourcc = i == 0 ? FAKE_FMT_QGBRG10 : FAKE_FMT_QGRBG10; /* the driver's default layout and orders */
         c->illum[0] = c->illum[1] = c->illum[2] = 1.0f;
         c->light = 1.0f;
         c->best_focus = 400;
@@ -208,13 +231,28 @@ static void settings_at(const struct state *s, uint32_t seq, int *exp_us, int *g
     }
 }
 
-static void put_pixel(uint8_t *line, int x, int v)
+/* One line of 10-bit values into the node's layout. */
+static void put_line(uint8_t *line, const uint16_t *v, int w, int qcom)
 {
-    uint8_t *g = line + (x >> 2) * 5;
-    int k = x & 3;
+    int x;
 
-    g[k] = (uint8_t)(v >> 2);
-    g[4] = (uint8_t)((g[4] & ~(3 << (2 * k))) | ((v & 3) << (2 * k)));
+    if (qcom) {
+        for (x = 0; x < w; x += 6) {
+            uint64_t word = 0;
+            int k;
+            for (k = 0; k < 6 && x + k < w; k++)
+                word |= (uint64_t)(v[x + k] & 0x3FF) << (10 * k);
+            for (k = 0; k < 8; k++)
+                line[(x / 6) * 8 + k] = (uint8_t)(word >> (8 * k));
+        }
+        return;
+    }
+    for (x = 0; x < w; x++) {
+        uint8_t *g = line + (x >> 2) * 5;
+        int k = x & 3;
+        g[k] = (uint8_t)(v[x] >> 2);
+        g[4] = (uint8_t)((g[4] & ~(3 << (2 * k))) | ((v[x] & 3) << (2 * k)));
+    }
 }
 
 /* Radiance of the scene at (u, v) for colour c, focus factor sharp (1 = sharp, 0 = blurred), pixel (x, y). */
@@ -253,7 +291,7 @@ static void make_frame(struct state *s, int index, uint32_t seq)
             ;
     }
     {
-        int key[8] = {c->mode, exp_us, gain, focus, pattern, (int)(c->light * 1000.0f),
+        int key[8] = {c->mode * 0x10000 + fmt_index(c->fourcc), exp_us, gain, focus, pattern, (int)(c->light * 1000.0f),
                       (int)(c->illum[0] * 100.0f) * 10000 + (int)(c->illum[1] * 100.0f) * 100 + (int)(c->illum[2] * 100.0f),
                       c->flat * 100000 + c->best_focus};
         if (s->cache != NULL && s->cache_len == s->len && !memcmp(key, s->cache_key, sizeof(key))) {
@@ -266,16 +304,20 @@ static void make_frame(struct state *s, int index, uint32_t seq)
     scale = c->light * exp_us * (gain / 256.0f) / 10000.0f * 700.0f;
     d = c->has_focus ? fabsf((float)(focus - c->best_focus)) / 60.0f : 0.0f;
     sharp = 1.0f / (1.0f + d * d);
-    for (y = 0; y < m->h; y++) {
-        uint8_t *line = s->buf[index] + (size_t)y * s->stride;
-        float v = (y + 0.5f) / m->h;
-        for (x = 0; x < m->w; x++) {
-            /* GBRG: G B on even lines, R G on odd lines. */
-            int col = (y & 1) ? ((x & 1) ? 1 : 0) : ((x & 1) ? 2 : 1);
-            float r = radiance(c, (x + 0.5f) / m->w, v, col, sharp, x, y, pattern) * c->illum[col] * scale;
-            int val = c->black + (int)lrintf(r);
-            put_pixel(line, x, val > 1023 ? 1023 : val);
+    {
+        int f = fmt_index(c->fourcc);
+        uint16_t *row = malloc(sizeof(uint16_t) * (size_t)m->w);
+        for (y = 0; y < m->h && row != NULL; y++) {
+            float v = (y + 0.5f) / m->h;
+            for (x = 0; x < m->w; x++) {
+                int col = k_fmts[f].cfa[y & 1][x & 1];
+                float r = radiance(c, (x + 0.5f) / m->w, v, col, sharp, x, y, pattern) * c->illum[col] * scale;
+                int val = c->black + (int)lrintf(r);
+                row[x] = (uint16_t)(val > 1023 ? 1023 : val);
+            }
+            put_line(s->buf[index] + (size_t)y * s->stride, row, m->w, k_fmts[f].qcom);
         }
+        free(row);
     }
     if (s->cache_len != s->len) {
         free(s->cache);
@@ -354,7 +396,7 @@ static void fill_fmt(struct state *s, struct v4l2_format *f)
     f->fmt.pix.height = (uint32_t)m->h;
     f->fmt.pix.pixelformat = s->cam.fourcc;
     f->fmt.pix.field = V4L2_FIELD_NONE;
-    f->fmt.pix.bytesperline = (uint32_t)((((m->w * 10 + 7) / 8) + 7) & ~7);
+    f->fmt.pix.bytesperline = (uint32_t)stride_of(s->cam.fourcc, m->w);
     f->fmt.pix.sizeimage = f->fmt.pix.bytesperline * (uint32_t)m->h;
 }
 

@@ -32,7 +32,7 @@ mach/q20_standby.h; the release kernel builds neither file.
  3 files changed, 56 insertions(+), 10 deletions(-)
 
 diff --git a/arch/arm/mach-msm/board-q20-camera-capture.c b/arch/arm/mach-msm/board-q20-camera-capture.c
-index c3d3e5a..15c95a5 100644
+index b425073..41e0085 100644
 --- a/arch/arm/mach-msm/board-q20-camera-capture.c
 +++ b/arch/arm/mach-msm/board-q20-camera-capture.c
 @@ -101,6 +101,8 @@
@@ -44,7 +44,7 @@ index c3d3e5a..15c95a5 100644
  #include "board-q20-camera.h"
  
  /* ======================================================================== */
-@@ -3096,6 +3098,7 @@ static void q20_cap_power_off(const char *why)
+@@ -3170,6 +3172,7 @@ static void q20_cap_power_off(const char *why)
  	if (q20_cap.sensor_init)
  		q20_cap_vcm_park(q20_cap_sens[cam]);
  	q20_cam_unhold(cam);
@@ -52,7 +52,7 @@ index c3d3e5a..15c95a5 100644
  	q20_cap.held = -1;
  	q20_cap.sensor_init = false;
  	q20_cap.sensor_bars = false;
-@@ -3121,9 +3124,11 @@ static int q20_cap_power_on(int cam)
+@@ -3195,9 +3198,11 @@ static int q20_cap_power_on(int cam)
  	if (q20_cap.dead || q20_cap.asleep)
  		return -EBUSY;
  	why[0] = 0;

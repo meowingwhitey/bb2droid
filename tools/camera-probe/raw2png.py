@@ -15,9 +15,10 @@ the high 8 bits of pixels 0..3, byte 4 their low 2 bits (pixel 0 in bits
     raw2png.py frame.raw out --sensor front --all-orders  (out-RGGB.png ... : find the order)
     raw2png.py frame.raw --sensor front --stats           (numbers only, no PNG)
 
-Other packings, to tell what the VFE really wrote: --packing plain16
-(16-bit little endian per pixel) or qcom10 (6 pixels in a 64-bit little-endian
-word).  The demosaic is the simplest one: each 2x2 Bayer cell becomes one RGB
+Other packings: --packing plain16 (16-bit little endian per pixel) or qcom10
+(6 pixels in a 64-bit little-endian word, lines padded to 16 bytes: the
+layout of the driver's pix path, the default path, and of
+its QCOM-packed V4L2 formats QB10/QG10/Qg10/QR10).  The demosaic is the simplest one: each 2x2 Bayer cell becomes one RGB
 pixel (half the width and height), after the black level, grey-world white
 balance (--wb gray, or --wb none) and a 2.2 gamma.  --full gives a bilinear
 demosaic at full size (slower).
@@ -76,7 +77,7 @@ def default_stride(width, packing):
         return mipi10_stride(width)
     if packing == 'plain16':
         return (width * 2 + 7) // 8 * 8
-    return (width + 5) // 6 * 8
+    return ((width + 5) // 6 * 8 + 15) // 16 * 16
 
 
 def unpack(data, width, height, stride, packing):

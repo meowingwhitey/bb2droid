@@ -56,25 +56,49 @@ static void pack_mipi(uint8_t *line, int x, int v)
     g[4] = (uint8_t)((g[4] & ~(3 << (2 * k))) | ((v & 3) << (2 * k)));
 }
 
-/* A raw frame: value(x, y, colour) for each pixel of a GBRG mosaic, MIPI packed. */
-static struct q20_raw make_raw(int w, int h, int (*value)(int x, int y, int c, void *ctx), void *ctx)
+/* QCOM packing: pixel k of each 64-bit little-endian word in bits 10k+9..10k. */
+static void pack_qcom(uint8_t *line, int x, int v)
+{
+    uint8_t *w = line + (x / 6) * 8;
+    uint64_t word = 0;
+    int k;
+
+    for (k = 0; k < 8; k++)
+        word |= (uint64_t)w[k] << (8 * k);
+    word &= ~((uint64_t)0x3FF << (10 * (x % 6)));
+    word |= (uint64_t)(v & 0x3FF) << (10 * (x % 6));
+    for (k = 0; k < 8; k++)
+        w[k] = (uint8_t)(word >> (8 * k));
+}
+
+/* A raw frame: value(x, y, colour) for each pixel of a GBRG mosaic, MIPI packed or (qcom) QCOM-packed with the
+ * driver's 16-byte line padding. */
+static struct q20_raw make_raw_packed(int w, int h, int (*value)(int x, int y, int c, void *ctx), void *ctx, int qcom)
 {
     struct q20_raw r;
-    int stride = (((w * 10 + 7) / 8) + 7) & ~7, x, y;
+    int stride = qcom ? ((w + 5) / 6 * 8 + 15) & ~15 : (((w * 10 + 7) / 8) + 7) & ~7, x, y;
     uint8_t *data = calloc((size_t)stride, (size_t)h);
 
     for (y = 0; y < h; y++)
         for (x = 0; x < w; x++) {
             int c = (y & 1) ? ((x & 1) ? 1 : 0) : ((x & 1) ? 2 : 1);
-            pack_mipi(data + (size_t)y * stride, x, value(x, y, c, ctx));
+            if (qcom)
+                pack_qcom(data + (size_t)y * stride, x, value(x, y, c, ctx));
+            else
+                pack_mipi(data + (size_t)y * stride, x, value(x, y, c, ctx));
         }
     r.data = data;
     r.width = w;
     r.height = h;
     r.stride = stride;
     r.order = Q20_BAYER_GBRG;
-    r.packing = Q20_RAW10_MIPI;
+    r.packing = qcom ? Q20_RAW10_QCOM : Q20_RAW10_MIPI;
     return r;
+}
+
+static struct q20_raw make_raw(int w, int h, int (*value)(int x, int y, int c, void *ctx), void *ctx)
+{
+    return make_raw_packed(w, h, value, ctx, 0);
 }
 
 static int flat_value(int x, int y, int c, void *ctx)
@@ -93,6 +117,13 @@ static void neutral_tone(struct q20_tone *t, int black)
     t->gain[0] = t->gain[1] = t->gain[2] = 1.0f;
     t->saturation = 1.0f;
     q20_tone_build(t);
+}
+
+/* A ramp across the frame with a different level per colour (so that every pixel differs from its neighbours). */
+static int flat_or_ramp(int x, int y, int c, void *ctx)
+{
+    (void)ctx;
+    return 64 + (x * 3 + y * 2 + c * 97) % 900;
 }
 
 /* ------------------------------------------------------------------ pipeline */
@@ -124,6 +155,55 @@ static void case_raw_unpack(void)
         free(d);
     }
     {
+        /* QCOM-packed, 37 pixels: 7 words, the last one partly used; lines padded to 16 bytes. */
+        int stride = ((w + 5) / 6 * 8 + 15) & ~15;
+        uint8_t *d = calloc((size_t)stride, (size_t)h + 1);
+        CHECK(stride == 64, "stride %d", stride);
+        for (y = 0; y < h; y++)
+            for (x = 0; x < w; x++)
+                pack_qcom(d + (size_t)y * stride, x, vals[y * w + x]);
+        r.data = d;
+        r.width = w;
+        r.height = h;
+        r.stride = stride;
+        r.order = Q20_BAYER_GBRG;
+        r.packing = Q20_RAW10_QCOM;
+        for (y = 0; y < h; y++)
+            for (x = 0; x < w; x++)
+                CHECK(q20_raw_pixel(&r, x, y) == vals[y * w + x], "QCOM pixel %d,%d: %d, not %d", x, y,
+                      q20_raw_pixel(&r, x, y), vals[y * w + x]);
+        /* Bits 63..60 of each word are 0. */
+        for (y = 0; y < h; y++)
+            for (x = 0; x < 7; x++)
+                CHECK((d[(size_t)y * stride + x * 8 + 7] & 0xF0) == 0, "word %d of line %d: top bits", x, y);
+        free(d);
+    }
+    {
+        /* The same mosaic in both layouts renders the same picture, also from crops that start inside a word. */
+        static const int crops[][4] = {{0, 0, 328, 186}, {8, 2, 300, 180}, {14, 4, 290, 170}};
+        struct q20_raw m = make_raw_packed(328, 186, flat_or_ramp, NULL, 0);
+        struct q20_raw q = make_raw_packed(328, 186, flat_or_ramp, NULL, 1);
+        struct q20_tone t;
+        unsigned c;
+        neutral_tone(&t, 64);
+        for (c = 0; c < 3; c++) {
+            int quality;
+            for (quality = 0; quality < 2; quality++) {
+                struct q20_rect crop = {crops[c][0], crops[c][1], crops[c][2], crops[c][3]};
+                uint8_t *a = calloc(1, 200 * 120 * 4), *b = calloc(1, 200 * 120 * 4);
+                struct q20_image ia = {Q20_IMG_RGBA, 200, 120, a, 800, NULL, NULL, NULL, 0, 0, 0};
+                struct q20_image ib = {Q20_IMG_RGBA, 200, 120, b, 800, NULL, NULL, NULL, 0, 0, 0};
+                CHECK(q20_isp_render(&m, &crop, &t, &ia, quality) == 0 && q20_isp_render(&q, &crop, &t, &ib, quality) == 0,
+                      "render");
+                CHECK(!memcmp(a, b, 200 * 120 * 4), "MIPI and QCOM layouts differ (crop %u, quality %d)", c, quality);
+                free(a);
+                free(b);
+            }
+        }
+        free((void *)m.data);
+        free((void *)q.data);
+    }
+    {
         uint16_t d16[37];
         uint8_t d8[37];
         for (x = 0; x < w; x++) {
@@ -147,14 +227,15 @@ static void case_raw_unpack(void)
 /* A grey field stays grey, in every output kind, both demosaics, every chroma layout. */
 static void case_grey_stays_grey(void)
 {
-    int level = 64 + 300;
-    struct q20_raw r = make_raw(328, 186, flat_value, &level);
+    int level = 64 + 300, qcom;
     struct q20_rect crop = {0, 0, 328, 186};
     struct q20_tone t;
     static const int sizes[][2] = {{80, 45}, {160, 120}, {320, 180}, {640, 480}};
     unsigned s;
 
     neutral_tone(&t, 64);
+    for (qcom = 0; qcom < 2; qcom++) {
+    struct q20_raw r = make_raw_packed(328, 186, flat_value, &level, qcom);
     for (s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
         int w = sizes[s][0], h = sizes[s][1], i;
         struct q20_image img = {Q20_IMG_RGBA, w, h, NULL, w * 4, NULL, NULL, NULL, 0, 0, 0};
@@ -203,6 +284,7 @@ static void case_grey_stays_grey(void)
         free(buf);
     }
     free((void *)r.data);
+    }
 }
 
 /* The scene's colour patches come out with the right hue (white light, neutral gains). */
@@ -534,7 +616,8 @@ static void case_nodes_and_sizes(void)
     fake_reset(1, 1, &rear, &front);
     CHECK(q20_v4l2_find(&fake_sys, Q20_CARD_REAR, &n) == 0, "rear found");
     CHECK(!strcmp(n.path, "/dev/video0") && n.n_modes == 3 && n.order == Q20_BAYER_GBRG &&
-              n.packing == Q20_RAW10_MIPI, "rear: %s %d modes order %d", n.path, n.n_modes, n.order);
+              n.packing == Q20_RAW10_QCOM, "rear: %s %d modes order %d packing %d", n.path, n.n_modes, n.order,
+          n.packing);
     CHECK(n.exposure.present && n.gain.present && n.focus.present && n.focus.max == 744 && n.focus.def == 284,
           "rear controls");
     CHECK(n.modes[0].frame_ns > 16000000 && n.modes[0].frame_ns < 17000000, "rear preview interval %lld",
@@ -553,6 +636,7 @@ static void case_nodes_and_sizes(void)
 
     CHECK(q20_v4l2_find(&fake_sys, Q20_CARD_FRONT, &n) == 0, "front found");
     CHECK(!n.focus.present && n.gain.min == 368, "front controls");
+    CHECK(n.order == Q20_BAYER_GRBG && n.packing == Q20_RAW10_QCOM, "front: 'Qg10' is QCOM-packed GRBG");
     CHECK(q20_engine_pick_modes(&n, &p, &st) == 0 && p == 0 && st == 0, "front modes");
     CHECK(q20_streams_build(&n, p, st, &s) == 0 && q20_streams_has_jpeg(&s, 1612, 1208) &&
               q20_streams_has_jpeg(&s, 1600, 1200) && q20_streams_has_jpeg(&s, 1600, 900), "front JPEG sizes");
@@ -580,6 +664,7 @@ struct trec {
     int status[256][Q20_MAX_OUTPUTS];
     int jpeg_size[256];
     int nonzero[256];
+    uint8_t bars[8][3];          /* centres of the 8 colour bars of the last 640x360 RGBA output */
     uint32_t frame[256];
     int shutter_seen[256];
 };
@@ -664,6 +749,11 @@ static void t_done(void *ctx, struct q20_req *r, const struct q20_res *res)
                 g_rec.jpeg_size[f] = r->out[i].jpeg_size;
             else if (q->mem[i] != NULL) {
                 size_t k, n = (size_t)r->out[i].width * r->out[i].height;
+                if (q->kind[i] == Q20_IMG_RGBA && r->out[i].width == 640 && r->out[i].height == 360) {
+                    int b;
+                    for (b = 0; b < 8; b++)
+                        memcpy(g_rec.bars[b], q->mem[i] + ((size_t)180 * 640 + (size_t)(b * 80 + 40)) * 4, 3);
+                }
                 for (k = 0; k < n; k += 97)
                     if (q->mem[i][k]) {
                         g_rec.nonzero[f] = 1;
@@ -1003,6 +1093,50 @@ static void case_engine_slow_driver(void)
     q20_engine_free(eng);
 }
 
+/* The sensor's colour bars (white, yellow, cyan, green, magenta, red, blue, black) come out right in every Bayer
+ * order the driver can report, QCOM-packed (the PIX0 path) and MIPI RAW10 (an RDI path): the order is taken
+ * from the fourcc, the layout and stride from the format. */
+static void case_colour_bars_per_order(void)
+{
+    static const uint32_t fourccs[] = {FAKE_FMT_QRGGB10, FAKE_FMT_QGRBG10, FAKE_FMT_QGBRG10, FAKE_FMT_QBGGR10,
+                                       FAKE_FMT_SGRBG10P};
+    static const char *names[] = {"QR10", "Qg10", "QG10", "QB10", "pgAA"};
+    static const int want[8][3] = {{1, 1, 1}, {1, 1, 0}, {0, 1, 1}, {0, 1, 0}, {1, 0, 1}, {1, 0, 0}, {0, 0, 1}, {0, 0, 0}};
+    unsigned i;
+
+    for (i = 0; i < sizeof(fourccs) / sizeof(fourccs[0]); i++) {
+        struct fake_cam *rear;
+        struct q20_engine *eng;
+        uint32_t f;
+        int b, c;
+
+        fake_reset(1, 0, &rear, NULL);
+        rear->fourcc = fourccs[i];
+        eng = open_engine(Q20_CARD_REAR, 0);
+        if (eng == NULL)
+            return;
+        for (f = 0; f < 30; f++) {
+            struct treq *q = new_req(f, 640, 360, 0, 0, 0, 0);
+            q->r.test_pattern = 1;
+            q20_engine_submit(eng, &q->r);
+        }
+        wait_done(30, 15);
+        CHECK(g_rec.done == 30 && rear->pattern == 1, "%s: done %d, pattern %d", names[i], g_rec.done, rear->pattern);
+        for (b = 0; b < 8; b++) {
+            const uint8_t *p = g_rec.bars[b];
+            int hi = 255, lo = 0;
+            for (c = 0; c < 3; c++) {
+                if (want[b][c] && p[c] < hi)
+                    hi = p[c];
+                if (!want[b][c] && p[c] > lo)
+                    lo = p[c];
+            }
+            CHECK((b == 7 ? lo < 40 : hi > 90 && hi > lo + 60), "%s bar %d: %d %d %d", names[i], b, p[0], p[1], p[2]);
+        }
+        q20_engine_free(eng);
+    }
+}
+
 static void case_engine_dead_camera(void)
 {
     struct fake_cam *rear;
@@ -1138,6 +1272,7 @@ static const struct {
     {"engine_autofocus", case_engine_autofocus},
     {"engine_stall_recovers", case_engine_stall_recovers},
     {"engine_slow_driver", case_engine_slow_driver},
+    {"colour_bars_per_order", case_colour_bars_per_order},
     {"engine_dead_camera", case_engine_dead_camera},
     {"engine_busy_then_free", case_engine_busy_then_free},
     {"engine_flush", case_engine_flush},

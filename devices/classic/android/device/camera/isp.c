@@ -83,6 +83,31 @@ void q20_tone_build(struct q20_tone *tone)
 
 /* ------------------------------------------------------------------ raw access */
 
+/* Little-endian 32-bit read (QCOM words are 8-byte aligned in 16-byte aligned lines; memcpy keeps it legal). */
+static inline uint32_t le32(const uint8_t *p)
+{
+    uint32_t v;
+
+    memcpy(&v, p, sizeof(v));
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    v = __builtin_bswap32(v);
+#endif
+    return v;
+}
+
+/* The 6 pixels of one QCOM word: bits 10k+9..10k, read as two 32-bit halves (cheap on a 32-bit CPU). */
+static inline void qcom_word(const uint8_t *w, uint16_t *dst)
+{
+    uint32_t lo = le32(w), hi = le32(w + 4);
+
+    dst[0] = (uint16_t)(lo & 0x3FF);
+    dst[1] = (uint16_t)((lo >> 10) & 0x3FF);
+    dst[2] = (uint16_t)((lo >> 20) & 0x3FF);
+    dst[3] = (uint16_t)(((lo >> 30) | (hi << 2)) & 0x3FF);
+    dst[4] = (uint16_t)((hi >> 8) & 0x3FF);
+    dst[5] = (uint16_t)((hi >> 18) & 0x3FF);
+}
+
 int q20_raw_pixel(const struct q20_raw *raw, int x, int y)
 {
     const uint8_t *line = raw->data + (size_t)y * raw->stride;
@@ -90,6 +115,11 @@ int q20_raw_pixel(const struct q20_raw *raw, int x, int y)
     switch (raw->packing) {
     case Q20_RAW8:
         return line[x] << 2;
+    case Q20_RAW10_QCOM: {
+        uint16_t px[6];
+        qcom_word(line + (size_t)(x / 6) * 8, px);
+        return px[x % 6];
+    }
     case Q20_RAW10_16:
         return (line[2 * x] | (line[2 * x + 1] << 8)) & 1023;
     case Q20_RAW10_MIPI:
@@ -116,6 +146,25 @@ static void unpack_line(const struct q20_raw *raw, int y, int x0, int n, uint16_
         for (; x < end; x++)
             *dst++ = (uint16_t)((line[2 * x] | (line[2 * x + 1] << 8)) & 1023);
         return;
+    case Q20_RAW10_QCOM: {
+        uint16_t px[6];
+        /* Head up to a word boundary, whole words straight into dst, tail. */
+        if (x % 6) {
+            int k;
+            qcom_word(line + (size_t)(x / 6) * 8, px);
+            for (k = x % 6; k < 6 && x < end; k++, x++)
+                *dst++ = px[k];
+        }
+        for (; x + 6 <= end; x += 6, dst += 6)
+            qcom_word(line + (size_t)(x / 6) * 8, dst);
+        if (x < end) {
+            int k;
+            qcom_word(line + (size_t)(x / 6) * 8, px);
+            for (k = 0; x < end; k++, x++)
+                *dst++ = px[k];
+        }
+        return;
+    }
     case Q20_RAW10_MIPI:
     default:
         /* Head up to a group boundary, whole groups, tail. */

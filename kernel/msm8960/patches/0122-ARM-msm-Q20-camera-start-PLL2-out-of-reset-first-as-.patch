@@ -1,0 +1,210 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ARM: msm: Q20: camera: start PLL2 out of reset first, as the
+ 8960 tree does
+
+On the phone PLL2 (MM_PLL1) locked at its first start after BB10, but
+no restart after our own stop of a full grab locked again (three
+grabs in two phone tests: the lock bit never held for 50 us
+within 5 ms, or came and went before the output was on).  Every
+register that can be read (MODE 0, L 29, M 17, N 27, CONFIG 0xc20000,
+STATUS 0 before the start) is the same at the first start and at a
+restart, and our stop is the tree's (__pll_clk_disable_reg(): MODE bits
+3:0 cleared in one write).
+
+Our start followed the generic __pll_clk_enable_reg() order: bypass off
+(b1), 10 us, out of reset (b2), 50 us, output on (b0).  The 8960 tree
+never runs that order for this PLL: msm8960_clock_pre_init()
+(clock-8960.c) ends with clk_ops_local_pll.enable = sr_pll_clk_enable,
+and pll2_clk uses clk_ops_local_pll, so on 8960 it starts out of reset
+first: b2, 10 us, b1, 60 us, b0 (clock-pll.c sr_pll_clk_enable()).
+That is the order the vendor kernel restarts PLL2 with for the GPU, MDP
+and CSI clocks all the time.
+
+q20_cap_pll2_on() now starts PLL2 in that order: MODE b2, 10 us, b1,
+60 us, then the existing lock hold (50 us in a row, at most 5 ms), b0
+and the check after the output is on.  The wait for a clear lock bit
+before the start, MODE back to the value found on a failure, and the
+stop are unchanged.  Same register, same three bits, same final value.
+
+Read-only additions for the log, so that a transient lock can be told
+from none at all if this is not the cause:
+- TEST_CTL (0x330) in the start crumb, the failure text and the stop
+  note, and TEST_CTL and STATUS in the boot line;
+- how often the lock bit came during the hold window and when it came
+  first;
+- the "PLL2 started" line names the order it used ("reset first" or
+  "legacy order"), and the failure text the step the window started
+  after.
+
+"echo var pll2legacy 1 > /proc/q20_cam_cap" brings the old bypass-first
+order and its 50 us back for an A/B test on the phone (default 0; the
+variant is appended last, so the other variant bits keep their
+numbers).
+---
+ arch/arm/mach-msm/board-q20-camera-capture.c | 78 +++++++++++++-------
+ 1 file changed, 50 insertions(+), 28 deletions(-)
+
+diff --git a/arch/arm/mach-msm/board-q20-camera-capture.c b/arch/arm/mach-msm/board-q20-camera-capture.c
+index 41e0085..9a8aced 100644
+--- a/arch/arm/mach-msm/board-q20-camera-capture.c
++++ b/arch/arm/mach-msm/board-q20-camera-capture.c
+@@ -1561,7 +1561,8 @@ static struct q20_cap_mem *q20_cap_vb_mem(struct vb2_buffer *vb)
+ #define MM_PLL2_M		0x324
+ #define MM_PLL2_N		0x328
+ #define MM_PLL2_CONFIG		0x32C
+-#define MM_PLL2_STATUS		0x334	/* b16 locked: not read by any code of the tree */
++#define MM_PLL2_TEST_CTL	0x330	/* read only, for the log */
++#define MM_PLL2_STATUS		0x334	/* b0 lock on the phone; b16 never seen */
+ #define Q20_CAP_PLL8_STATUS	(MSM_CLK_CTL_BASE + 0x3158)	/* b16 active */
+ 
+ #define CC_BRANCH	BIT(0)
+@@ -1766,7 +1767,8 @@ static bool q20_cap_rdi_reg_forced;
+  * /proc/q20_cam_cap lists them.  The defaults follow BB10's own RDI0 set-up
+  * (BB10's register values);
+  * each one turned off gives the first set-up's value.  All write only VFE or ISPIF
+- * registers, or set the trigger type of the VFE interrupt line.
++ * registers, or set the trigger type of the VFE interrupt line; pll2legacy
++ * changes only the order of PLL2's MODE writes (the same three bits).
+  */
+ enum {
+ 	Q20_VAR_DUMP,		/* register dump 300 ms after the start (reads only) */
+@@ -1790,11 +1792,13 @@ enum {
+ 	Q20_VAR_SKIP0,		/* pix: CAMIF skip patterns 0 instead of BB10's 0xFFFFFFFF */
+ 	Q20_VAR_UBBIG,		/* WM0 UB 0x3BF (all of BB10's image UB space) instead of 0x217 */
+ 	Q20_VAR_VFEFAST,	/* front: VFE at the plan's rear rate (153.6 / 228.57 MHz) instead of BB10's 76.8 */
++	Q20_VAR_PLL2LEGACY,	/* PLL2 started bypass off first (__pll_clk_enable_reg) instead of sr_pll_clk_enable's order */
+ 	Q20_VAR_N
+ };
+ static const char * const q20_cap_var_name[Q20_VAR_N] = {
+ 	"dump", "irqedge", "bb10rdi", "axicfg", "regall", "bb10bus", "bb10wm", "ispiffirst", "comp", "camif",
+ 	"ispifctrl", "wmline", "intfcmd1", "bb10rst", "wmdump", "burst2", "pixframe", "skip0", "ubbig", "vfefast",
++	"pll2legacy",
+ };
+ static unsigned long q20_cap_var = BIT(Q20_VAR_DUMP) | BIT(Q20_VAR_IRQEDGE) | BIT(Q20_VAR_BB10RDI) |
+ 	BIT(Q20_VAR_AXICFG) | BIT(Q20_VAR_REGALL) | BIT(Q20_VAR_BB10BUS) | BIT(Q20_VAR_BB10WM) |
+@@ -2012,16 +2016,25 @@ static void q20_cap_rcg_rate(u32 cc, u32 md, u32 ns, u32 md_val, u32 ns_val, boo
+  * PLL2 (MM_PLL1) for the pll2 plan, while a camera is held: started only
+  * when it is found off (MODE 0: nothing uses it; it has no vote register)
+  * and its L, M, N and CONFIG still hold the values found at boot, which are
+- * BB10's (L 29, M 17, N 27: 800 MHz from PXO).  Only MODE is written,
+- * clock-pll.c's order.  Otherwise the stream runs on the pll8 plan.
++ * BB10's (L 29, M 17, N 27: 800 MHz from PXO).  Only MODE is written, in
++ * the order the 8960 tree uses for this PLL: msm8960_clock_pre_init()
++ * (clock-8960.c) replaces clk_ops_local_pll.enable with sr_pll_clk_enable()
++ * (clock-pll.c): out of reset, 10 us, bypass off, 60 us, output on.  The
++ * generic __pll_clk_enable_reg() order (bypass off first) is not what the
++ * tree runs on 8960; with it PLL2 locked at the first start after BB10 and
++ * not after our own stop (two phone tests).  "var pll2legacy 1" brings
++ * that order back for a comparison.  The stop is clock-pll.c's
++ * __pll_clk_disable_reg(), the tree's disable for this PLL.  Without the
++ * lock the stream runs on the pll8 plan.
+  */
+ #define Q20_PLL2_LOCK	(BIT(0) | BIT(16))
+ 
+ static int q20_cap_pll2_on(char *why, size_t len)
+ {
+ 	u32 mode = mm_r(MM_PLL2_MODE), l = mm_r(MM_PLL2_L), m = mm_r(MM_PLL2_M), n = mm_r(MM_PLL2_N);
+-	u32 cfg = mm_r(MM_PLL2_CONFIG);
+-	int i, held, stale;
++	u32 cfg = mm_r(MM_PLL2_CONFIG), tc = mm_r(MM_PLL2_TEST_CTL);
++	bool legacy = Q20_VAR(PLL2LEGACY), on, was;
++	int i, held, stale, rises, first;
+ 
+ 	q20_cap_found.pll2_started = false;
+ 	if (mode & 0xF) {
+@@ -2035,34 +2048,41 @@ static int q20_cap_pll2_on(char *why, size_t len)
+ 		return -EINVAL;
+ 	}
+ 	/*
+-	 * clock-pll.c's order (bypass off, 10 us, out of reset, output on) and
+-	 * its 50 us lock time, then the lock in STATUS (bit 0 on the phone; bit
+-	 * 16, the vote-active bit of the voted PLLs, is accepted too), held for
+-	 * 50 us in a row, at most 5 ms; checked again after the output is on.
+-	 * On the phone a second start read bit 0 set 3 us after the reset release and
+-	 * clear after the output went on; CSI0 (an M/N root on PLL2) then did not
+-	 * start.  The bit is waited for to be clear before the start (it can
+-	 * linger), and a single reading of it is not taken as the lock.
++	 * sr_pll_clk_enable()'s order and its 60 us lock time, then the lock in
++	 * STATUS (bit 0 on the phone; bit 16, the vote-active bit of the voted
++	 * PLLs, is accepted too), held for 50 us in a row, at most 5 ms; checked
++	 * again after the output is on.  On the phone a second start read bit 0 set
++	 * 3 us after the reset release and clear after the output went on; CSI0
++	 * (an M/N root on PLL2) then did not start.  The bit is waited for to be
++	 * clear before the start (it can linger), and a single reading of it is
++	 * not taken as the lock.  How often the bit came and when it came first
++	 * are logged: a bit that comes and goes is a transient lock, one that
++	 * never comes is none at all.
+ 	 */
+ 	for (i = 0; i < 2000 && (mm_r(MM_PLL2_STATUS) & Q20_PLL2_LOCK); i++)
+ 		udelay(1);
+ 	stale = i;
+-	q20_cap_crumb("PLL2: bypass off, out of reset (MODE 0x%x STATUS 0x%x, lock bit clear after %d us)", mode,
+-		      mm_r(MM_PLL2_STATUS), stale);
+-	mm_w(mode | BIT(1), MM_PLL2_MODE);
++	q20_cap_crumb("PLL2: %s (MODE 0x%x STATUS 0x%x TEST_CTL 0x%x, lock bit clear after %d us)",
++		      legacy ? "bypass off, out of reset (legacy order)" : "out of reset, bypass off", mode,
++		      mm_r(MM_PLL2_STATUS), tc, stale);
++	mm_w(mode | (legacy ? BIT(1) : BIT(2)), MM_PLL2_MODE);	/* BYPASSNL first, or RESET_N first */
+ 	udelay(10);
+ 	mm_w(mode | BIT(1) | BIT(2), MM_PLL2_MODE);
+-	udelay(50);
+-	for (i = 0, held = 0; i < 5000 && held < 50; i++) {
+-		held = (mm_r(MM_PLL2_STATUS) & Q20_PLL2_LOCK) ? held + 1 : 0;
++	udelay(legacy ? 50 : 60);
++	for (i = 0, held = 0, rises = 0, first = -1, was = false; i < 5000 && held < 50; i++) {
++		on = !!(mm_r(MM_PLL2_STATUS) & Q20_PLL2_LOCK);
++		if (on && !was && rises++ == 0)
++			first = i;
++		was = on;
++		held = on ? held + 1 : 0;
+ 		udelay(1);
+ 	}
+ 	if (held < 50) {
+ 		u32 st = mm_r(MM_PLL2_STATUS);
+ 
+ 		mm_w(mode, MM_PLL2_MODE);
+-		snprintf(why, len, "PLL2 not locked (held 50 us) 5 ms after its reset release (STATUS 0x%x): stopped, MODE 0x%x",
+-			 st, mm_r(MM_PLL2_MODE));
++		snprintf(why, len, "PLL2 not locked (held 50 us) 5 ms after %s (STATUS 0x%x, bit came %d times, first +%d us, TEST_CTL 0x%x): stopped, MODE 0x%x",
++			 legacy ? "reset release" : "bypass off", st, rises, first, tc, mm_r(MM_PLL2_MODE));
+ 		return -ETIMEDOUT;
+ 	}
+ 	if (stale >= 2000)
+@@ -2077,8 +2097,9 @@ static int q20_cap_pll2_on(char *why, size_t len)
+ 		return -EIO;
+ 	}
+ 	q20_cap_found.pll2_started = true;
+-	q20_cap_note("PLL2 started (L 29 M 17 N 27 CONFIG 0x%x as found): locked and held 50 us after %d us, MODE 0x%x STATUS 0x%x",
+-		     cfg, 50 + i, mm_r(MM_PLL2_MODE), mm_r(MM_PLL2_STATUS));
++	q20_cap_note("PLL2 started (L 29 M 17 N 27 CONFIG 0x%x as found, %s): locked and held 50 us after %d us (bit came %d times, first +%d us), MODE 0x%x STATUS 0x%x",
++		     cfg, legacy ? "legacy order" : "reset first", (legacy ? 50 : 60) + i, rises, first,
++		     mm_r(MM_PLL2_MODE), mm_r(MM_PLL2_STATUS));
+ 	return 0;
+ }
+ 
+@@ -2093,8 +2114,8 @@ static void q20_cap_pll2_off(void)
+ 	/* the lock bit lingers after the stop; the next start waits for it too */
+ 	for (i = 0; i < 2000 && (mm_r(MM_PLL2_STATUS) & Q20_PLL2_LOCK); i++)
+ 		udelay(1);
+-	q20_cap_note("PLL2 stopped: MODE 0x%x, STATUS 0x%x (lock bit clear after %d us)", mm_r(MM_PLL2_MODE),
+-		     mm_r(MM_PLL2_STATUS), i);
++	q20_cap_note("PLL2 stopped: MODE 0x%x, STATUS 0x%x (lock bit clear after %d us), TEST_CTL 0x%x", mm_r(MM_PLL2_MODE),
++		     mm_r(MM_PLL2_STATUS), i, mm_r(MM_PLL2_TEST_CTL));
+ }
+ 
+ /* footswitch-8x60.c's enable, with the VFE core, AHB and AXI clocks running */
+@@ -5077,9 +5098,10 @@ static int __init q20_cap_init(void)
+ 	q20_cap_pll2_boot[2] = mm_r(MM_PLL2_M);
+ 	q20_cap_pll2_boot[3] = mm_r(MM_PLL2_N);
+ 	q20_cap_pll2_boot[4] = mm_r(MM_PLL2_CONFIG);
+-	pr_info("q20: cap: clock plan %s; PLL2 found MODE 0x%x L %u M %u N %u CONFIG 0x%x\n",
++	pr_info("q20: cap: clock plan %s; PLL2 found MODE 0x%x L %u M %u N %u CONFIG 0x%x TEST_CTL 0x%x STATUS 0x%x\n",
+ 		q20_cap_plans[q20_cap_plan_idx].name, q20_cap_pll2_boot[0], q20_cap_pll2_boot[1],
+-		q20_cap_pll2_boot[2], q20_cap_pll2_boot[3], q20_cap_pll2_boot[4]);
++		q20_cap_pll2_boot[2], q20_cap_pll2_boot[3], q20_cap_pll2_boot[4], mm_r(MM_PLL2_TEST_CTL),
++		mm_r(MM_PLL2_STATUS));
+ 	q20_cap.ready = true;
+ 	pr_info("q20: cap: ready, nothing powered (V4L2 nodes, /proc/q20_cam_cap)\n");
+ 	return 0;

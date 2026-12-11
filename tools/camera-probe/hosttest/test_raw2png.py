@@ -82,6 +82,14 @@ class Packing(unittest.TestCase):
             self.assertEqual(len(data), raw2png.mipi10_stride(w) * 3)
             self.assertEqual(raw2png.unpack(data, w, 3, raw2png.mipi10_stride(w), 'mipi10'), rows)
 
+    def test_qcom10_stride(self):
+        # the pix path: 6 pixels per 64-bit word, lines padded to 16 bytes (128-bit write-master units)
+        self.assertEqual(raw2png.default_stride(1612, 'qcom10'), 2160)
+        self.assertEqual(raw2png.default_stride(1640, 'qcom10'), 2192)
+        self.assertEqual(raw2png.default_stride(3280, 'qcom10'), 4384)
+        self.assertEqual(raw2png.default_stride(1612, 'qcom10') * 1208, 2609280)
+        self.assertEqual(raw2png.default_stride(3280, 'qcom10') * 2464, 10802176)
+
     def test_plain16_and_qcom10(self):
         vals = [1, 2, 1023, 512, 0, 77, 300]
         p16 = b''.join(struct.pack('<H', v) for v in vals) + b'\0\0'

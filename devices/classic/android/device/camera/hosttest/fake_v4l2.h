@@ -4,7 +4,8 @@
 /*
  * A stand-in for the test kernel's capture driver, behind the system-call table of v4l2.h (struct q20_sys), for
  * the host tests of camera.q20. It follows the driver's contract as the kernel side wrote it down: QUERYCAP card
- * "q20-rear"/"q20-front", one MIPI RAW10 packed Bayer format (order in the fourcc), discrete sizes with one frame
+ * "q20-rear"/"q20-front", one 10-bit Bayer format, QCOM-packed by default (6 pixels per 64-bit word, lines padded
+ * to 16 bytes) or MIPI RAW10 (fake_cam.fourcc; the order is in the fourcc), discrete sizes with one frame
  * interval each, MMAP buffers (2..6, at least 2 queued before STREAMON), the first 3 frames after STREAMON not
  * delivered, sequence numbers with gaps for dropped frames, CLOCK_MONOTONIC timestamps at the start of readout,
  * EXPOSURE in microseconds clamped to the mode, GAIN in 1/256 clamped to the node's range, FOCUS_ABSOLUTE, a
@@ -25,6 +26,17 @@
 extern "C" {
 #endif
 
+/* The layouts and orders the driver may report (fourccs of v4l2.c). */
+#define FAKE_FOURCC(a, b, c, d) ((uint32_t)(a) | ((uint32_t)(b) << 8) | ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
+#define FAKE_FMT_QBGGR10 FAKE_FOURCC('Q', 'B', '1', '0')
+#define FAKE_FMT_QGBRG10 FAKE_FOURCC('Q', 'G', '1', '0')
+#define FAKE_FMT_QGRBG10 FAKE_FOURCC('Q', 'g', '1', '0')
+#define FAKE_FMT_QRGGB10 FAKE_FOURCC('Q', 'R', '1', '0')
+#define FAKE_FMT_SBGGR10P FAKE_FOURCC('p', 'B', 'A', 'A')
+#define FAKE_FMT_SGBRG10P FAKE_FOURCC('p', 'G', 'A', 'A')
+#define FAKE_FMT_SGRBG10P FAKE_FOURCC('p', 'g', 'A', 'A')
+#define FAKE_FMT_SRGGB10P FAKE_FOURCC('p', 'R', 'A', 'A')
+
 struct fake_mode {
     int w, h;
     int64_t frame_ns;
@@ -35,7 +47,7 @@ struct fake_cam {
     /* What the node is. */
     const char *card;
     int index;              /* /dev/video<index> */
-    uint32_t fourcc;
+    uint32_t fourcc;        /* FAKE_FMT_*: layout and Bayer order (rear QG10, front Qg10 after a reset) */
     int nmodes;
     struct fake_mode modes[4];
     int gain_min, gain_max;
@@ -63,9 +75,9 @@ struct fake_cam {
 /* The table to hand to the HAL (open, ioctl, mmap, munmap, poll, close). */
 extern const struct q20_sys fake_sys;
 
-/* Resets the driver to two nodes: rear (S5K3H7-like: GBRG, 1640x926@60, 3280x2464@24, 3280x1852@30, gain
- * 1x..16x, lens 0..744) as /dev/video0 and front (A2030-like: 1612x1208@29.8, gain 1.4375x..14.375x, fixed focus)
- * as /dev/video1. rear_present/front_present 0 removes a node. Returns the two (NULL when absent). */
+/* Resets the driver to two nodes: rear (S5K3H7-like: QCOM-packed GBRG, 1640x926@60, 3280x2464@24, 3280x1852@30,
+ * gain 1x..16x, lens 0..744) as /dev/video0 and front (A2030-like: QCOM-packed GRBG, 1612x1208@29.8, gain
+ * 1.4375x..14.375x, fixed focus) as /dev/video1. rear_present/front_present 0 removes a node. Returns the two (NULL when absent). */
 void fake_reset(int rear_present, int front_present, struct fake_cam **rear, struct fake_cam **front);
 
 /* The colour of a scene patch under white light, for the colour checks: 0 red, 1 green, 2 blue, 3 white,

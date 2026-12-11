@@ -31,6 +31,12 @@
 #ifndef V4L2_PIX_FMT_SRGGB10P
 #define V4L2_PIX_FMT_SRGGB10P v4l2_fourcc('p', 'R', 'A', 'A')
 #endif
+/* Qualcomm's QCOM-packed 10-bit Bayer (their later videodev2.h; private to the Q20 capture driver): the frames of
+ * the ISPIF PIX0 / VFE path, 6 pixels per 64-bit word, lines padded to 16 bytes. */
+#define Q20_PIX_FMT_QBGGR10 v4l2_fourcc('Q', 'B', '1', '0')
+#define Q20_PIX_FMT_QGBRG10 v4l2_fourcc('Q', 'G', '1', '0')
+#define Q20_PIX_FMT_QGRBG10 v4l2_fourcc('Q', 'g', '1', '0')
+#define Q20_PIX_FMT_QRGGB10 v4l2_fourcc('Q', 'R', '1', '0')
 
 static int sys_open(const char *path, int flags)
 {
@@ -82,6 +88,10 @@ static const struct {
     enum q20_bayer order;
     enum q20_packing packing;
 } k_formats[] = {
+    {Q20_PIX_FMT_QRGGB10, Q20_BAYER_RGGB, Q20_RAW10_QCOM},
+    {Q20_PIX_FMT_QGRBG10, Q20_BAYER_GRBG, Q20_RAW10_QCOM},
+    {Q20_PIX_FMT_QGBRG10, Q20_BAYER_GBRG, Q20_RAW10_QCOM},
+    {Q20_PIX_FMT_QBGGR10, Q20_BAYER_BGGR, Q20_RAW10_QCOM},
     {V4L2_PIX_FMT_SRGGB10P, Q20_BAYER_RGGB, Q20_RAW10_MIPI},
     {V4L2_PIX_FMT_SGRBG10P, Q20_BAYER_GRBG, Q20_RAW10_MIPI},
     {V4L2_PIX_FMT_SGBRG10P, Q20_BAYER_GBRG, Q20_RAW10_MIPI},
@@ -322,9 +332,19 @@ int q20_v4l2_set_mode(struct q20_v4l2 *v, int mode)
     v->width = (int)fmt.fmt.pix.width;
     v->height = (int)fmt.fmt.pix.height;
     v->stride = (int)fmt.fmt.pix.bytesperline;
-    if (v->stride <= 0)
-        v->stride = v->info.packing == Q20_RAW10_MIPI ? (v->width * 10 + 7) / 8
-                                                      : v->width * (v->info.packing == Q20_RAW8 ? 1 : 2);
+    if (v->stride <= 0) {
+        switch (v->info.packing) {
+        case Q20_RAW10_QCOM:
+            v->stride = ((v->width + 5) / 6 * 8 + 15) & ~15;
+            break;
+        case Q20_RAW10_MIPI:
+            v->stride = (v->width * 10 + 7) / 8;
+            break;
+        default:
+            v->stride = v->width * (v->info.packing == Q20_RAW8 ? 1 : 2);
+            break;
+        }
+    }
     v->fmt_mode = mode;
     return 0;
 }
