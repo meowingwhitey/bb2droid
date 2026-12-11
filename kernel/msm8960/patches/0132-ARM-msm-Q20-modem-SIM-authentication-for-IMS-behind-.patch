@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ARM: msm: Q20: modem: SIM authentication for IMS behind
+ q20_modem_allow=ims
+
+An IMS registration answers the network's AKA challenge with the SIM:
+the card computes RES, CK and IK from RAND and AUTN with its own key.
+Through the kernel's QMUX devices a client could not ask the card for
+that, as UIM authenticate was not on the allow-list.
+
+A new word of q20_modem_allow= opens that one message:
+
+  q20_modem_allow=ims (with the others: wms,voice,mode,ims)
+
+- UIM authenticate 0x0034 with exactly two TLVs, both required, each
+  once:
+  - 0x01, the SIM application: application type 0x00 (primary
+    GSM/UMTS provisioning, the USIM) or 0x04 (non-provisioning on slot
+    1, named by its AID, e.g. the ISIM), then the AID length and at
+    most 16 bytes of AID, filling the TLV;
+  - 0x02, the authentication data: context 0x03 (3G security, USIM AKA)
+    or 0x0B (IMS AKA), a 16-bit length of 34, and the challenge as
+    TS 31.102 gives it for both contexts: 16, RAND, 16, AUTN.
+- Refused: the response-by-indication TLV (0x10), every other context
+  (GSM algorithm run, CAVE, GSM security, VGCS/VBS, GBA bootstrapping
+  and NAF derivation, MBMS, HTTP digest, compute IP), and every other
+  UIM message beyond the reads allowed already (no PIN operation, no
+  file write, no power, no APDU or logical channel).
+
+The message ID, the TLV IDs and the context values are those of the
+QMI UIM service definition (QMI_UIM_AUTHENTICATE); libqmi does not
+define this message, its SIM application TLV (0x01) and application
+type values are the same as there.  CTL get client ID for UIM was
+allowed already.  The answer goes to the file that sent the request,
+as every answer does.  /proc/q20_modem prints the words in effect,
+e.g. wms,voice,mode,ims.
+---
+ arch/arm/mach-msm/board-q20-modem.c | 58 ++++++++++++++++++++++++++++++-------
+ 1 file changed, 47 insertions(+), 11 deletions(-)
+
+diff --git a/arch/arm/mach-msm/board-q20-modem.c b/arch/arm/mach-msm/board-q20-modem.c
+index b8c5153..867e1b0 100644
+--- a/arch/arm/mach-msm/board-q20-modem.c
++++ b/arch/arm/mach-msm/board-q20-modem.c
+@@ -84,6 +84,16 @@
+  * which a modem start undoes (persistent low power, offline, reset and the others are refused).
+  * For tests of the radio technologies, such as LTE only, and of a fresh registration.
+  *
++ * q20_modem_allow=ims (alone or with the others, e.g. wms,voice,mode,ims) adds UIM authenticate
++ * (0x0034) for the AKA challenge of an IMS registration, with exactly two TLVs, both required:
++ * the SIM application (0x01: the primary GSM/UMTS provisioning application, the USIM, or a
++ * non-provisioning application on slot 1 named by its AID, such as the ISIM) and the
++ * authentication data (0x02) with the 3G security context (0x03, USIM AKA) or the IMS AKA
++ * context (0x0B) and the challenge of TS 31.102 (RAND and AUTN, 16 bytes each, each after its
++ * length byte).  The card computes RES, CK and IK (or AUTS) from its own key; the answer goes
++ * back to the file that sent the request.  Nothing else of UIM: no PIN, no file write, no GBA,
++ * MBMS or HTTP digest context, no GSM or CAVE algorithm run, no response by indication (0x10).
++ *
+  * With q20_modem= other than off, /dev/mem refuses shared memory, the APCS
+  * IPC page and the A2 BAM (q20_devmem_ok(), called by drivers/char/mem.c),
+  * so a /dev/mem tool and this driver never share a channel.
+@@ -169,6 +179,7 @@
+ #define Q20_MDM_ALLOW_WMS	(1 << 0)	/* q20_modem_allow=wms */
+ #define Q20_MDM_ALLOW_VOICE	(1 << 1)	/* q20_modem_allow=voice */
+ #define Q20_MDM_ALLOW_MODE	(1 << 2)	/* q20_modem_allow=mode */
++#define Q20_MDM_ALLOW_IMS	(1 << 3)	/* q20_modem_allow=ims */
+ 
+ int q20_mdm_mode;		/* Q20_MDM_OFF, _CNTL, _DATA */
+ bool q20_mdm_early;		/* q20_modem=dataearly: the A2 BAM taken over at arch_initcall */
+@@ -191,7 +202,7 @@ static int __init q20_mdm_setup(char *p)
+ }
+ early_param("q20_modem", q20_mdm_setup);
+ 
+-/* q20_modem_allow=wms, voice and mode, comma-separated, or off (default): see the top of this file. */
++/* q20_modem_allow=wms, voice, mode and ims, comma-separated, or off (default): see the top of this file. */
+ static int __init q20_mdm_allow_setup(char *p)
+ {
+ 	char *w;
+@@ -204,8 +215,10 @@ static int __init q20_mdm_allow_setup(char *p)
+ 			allow |= Q20_MDM_ALLOW_VOICE;
+ 		else if (!strcmp(w, "mode"))
+ 			allow |= Q20_MDM_ALLOW_MODE;
++		else if (!strcmp(w, "ims"))
++			allow |= Q20_MDM_ALLOW_IMS;
+ 		else if (strcmp(w, "off")) {
+-			pr_warn("q20_modem_allow=%s ignored: wms, voice and mode, comma-separated, or off\n", w);
++			pr_warn("q20_modem_allow=%s ignored: wms, voice, mode and ims, comma-separated, or off\n", w);
+ 			return 0;
+ 		}
+ 	}
+@@ -381,6 +394,8 @@ static const struct { u8 svc; u16 msg; } q20_mdm_allowed[] = {
+  *                     in q20_mdm_qmi_check)
+  *   DMS      0x002E   set operating mode (q20_modem_allow=   0x01 mode: 0x00 online or 0x01 low
+  *                     mode; value checked there too)         power only
++ *   UIM      0x0034   authenticate (q20_modem_allow=ims;     0x01 SIM application, 0x02 context
++ *                     values checked there too)              and challenge (both required)
+  *
+  * CTL get client ID (0x22) then also accepts WMS or VOICE.  Not here: WMS reset, delivery setting (0x32),
+  * delete (0x24), modify tag, set memory status (0x3B), set primary client, set SMSC address (0x35:
+@@ -408,6 +423,7 @@ static const struct {
+ 	{ Q20_QMI_VOICE, 0x002F, Q20_MDM_ALLOW_VOICE, "", "" },
+ 	{ Q20_QMI_NAS, 0x0033, Q20_MDM_ALLOW_MODE, "\x11\x17", "\x11\x17" },
+ 	{ Q20_QMI_DMS, 0x002E, Q20_MDM_ALLOW_MODE, "\x01", "\x01" },
++	{ Q20_QMI_UIM, 0x0034, Q20_MDM_ALLOW_IMS, "\x01\x02", "\x01\x02" },
+ };
+ 
+ static u16 q20_le16(const u8 *p)
+@@ -480,7 +496,7 @@ static noinline int q20_mdm_qmi_check(struct q20_mdm_ch *ch, const u8 *b, size_t
+ 	const char *need;
+ 	size_t hdr, off;
+ 	unsigned i;
+-	u16 l;
++	u16 l, l1;
+ 	int rc = 0;
+ 
+ 	*rel = -1;
+@@ -532,6 +548,24 @@ static noinline int q20_mdm_qmi_check(struct q20_mdm_ch *ch, const u8 *b, size_t
+ 		if (!v || l != 1 || v[0] > 0x01)
+ 			return -EPERM;
+ 	}
++	if (*svc == Q20_QMI_UIM && *msg == 0x0034) {
++		/* The SIM application: type 0x00 (primary GSM/UMTS provisioning, the USIM) or 0x04
++		 * (non-provisioning on slot 1, named by its AID, e.g. the ISIM); AID length and AID of
++		 * at most 16 bytes (one at least for 0x04) filling the TLV. */
++		v = q20_mdm_tlv(b, hdr, n, 0x01, &l1);
++		if (!v || l1 < 2 || l1 != 2 + v[1] || v[1] > 16 || (v[0] != 0x00 && v[0] != 0x04) ||
++		    (v[0] == 0x04 && !v[1]))
++			return -EPERM;
++		/* The context, 0x03 (3G security, USIM AKA) or 0x0B (IMS AKA) only, and the challenge of
++		 * TS 31.102 for both: 16, RAND, 16, AUTN (34 bytes after the 16-bit length). */
++		v = q20_mdm_tlv(b, hdr, n, 0x02, &l);
++		if (!v || l != 3 + 34 || (v[0] != 0x03 && v[0] != 0x0B) || q20_le16(v + 1) != 34 || v[3] != 16 ||
++		    v[3 + 17] != 16)
++			return -EPERM;
++		/* Each TLV once: the two found fill the message (a second 0x01 or 0x02 would follow them). */
++		if (n - hdr != 3 + l1 + 3 + l)
++			return -EPERM;
++	}
+ 	if (*svc == Q20_QMI_CTL && (*msg == 0x0022 || *msg == 0x0023) && !q20_mdm_tlvs_only(b, hdr, n, "\x01", 1))
+ 		return -EPERM;
+ 	if (*svc == Q20_QMI_CTL && *msg == 0x0022) {
+@@ -1200,18 +1234,19 @@ static const char *q20_mdm_ss(u32 s)
+ 
+ static int q20_mdm_proc_show(struct seq_file *m, void *v)
+ {
+-	int i;
++	static const char *const q20_mdm_allow_words[] = { "wms", "voice", "mode", "ims" };	/* bit order */
++	int i, n;
+ 
+ 	seq_printf(m, "q20_modem=%s; interrupt %s, %lu taken; %s\n",
+ 		   q20_mdm_mode == Q20_MDM_DATA ? (q20_mdm_early ? "dataearly" : "data") :
+ 		   q20_mdm_mode == Q20_MDM_CNTL ? "cntl" : "off",
+ 		   q20mdm.irq_on ? "requested" : "not requested", q20mdm.irqs,
+ 		   q20mdm.stopped ? "stopped (panic or restart)" : "running");
+-	seq_printf(m, "q20_modem_allow=%s%s%s%s%s%s\n", q20_mdm_allow & Q20_MDM_ALLOW_WMS ? "wms" : "",
+-		   (q20_mdm_allow & Q20_MDM_ALLOW_WMS) && (q20_mdm_allow & ~Q20_MDM_ALLOW_WMS) ? "," : "",
+-		   q20_mdm_allow & Q20_MDM_ALLOW_VOICE ? "voice" : "",
+-		   (q20_mdm_allow & Q20_MDM_ALLOW_VOICE) && (q20_mdm_allow & Q20_MDM_ALLOW_MODE) ? "," : "",
+-		   q20_mdm_allow & Q20_MDM_ALLOW_MODE ? "mode" : "", q20_mdm_allow ? "" : "off");
++	seq_puts(m, "q20_modem_allow=");
++	for (i = 0, n = 0; i < ARRAY_SIZE(q20_mdm_allow_words); i++)
++		if (q20_mdm_allow & (1 << i))
++			seq_printf(m, "%s%s", n++ ? "," : "", q20_mdm_allow_words[i]);
++	seq_printf(m, "%s\n", n ? "" : "off");
+ 	if (q20mdm.smsm && q20mdm.smsm_n > SMSM_MODEM_STATE)
+ 		seq_printf(m, "smsm: apps 0x%08x modem 0x%08x (read only)\n",
+ 			   __raw_readl(q20mdm.smsm + SMSM_APPS_STATE), __raw_readl(q20mdm.smsm + SMSM_MODEM_STATE));
+@@ -1360,10 +1395,11 @@ static int __init q20_mdm_init(void)
+ 	register_reboot_notifier(&q20_mdm_reboot_nb);
+ 	pr_info("%d of the %d QMUX control channels found; /dev/smdcntl0-9 adopt theirs at the first open (nothing written before)\n",
+ 		found, Q20_MDM_NCH);
+-	pr_info("SMS (WMS) %s, call control (VOICE) %s, mode preference until power cycle and low power/online (NAS, DMS) %s (q20_modem_allow=)\n",
++	pr_info("SMS (WMS) %s, call control (VOICE) %s, mode preference until power cycle and low power/online (NAS, DMS) %s, SIM authentication for IMS (UIM) %s (q20_modem_allow=)\n",
+ 		q20_mdm_allow & Q20_MDM_ALLOW_WMS ? "allowed" : "refused",
+ 		q20_mdm_allow & Q20_MDM_ALLOW_VOICE ? "allowed" : "refused",
+-		q20_mdm_allow & Q20_MDM_ALLOW_MODE ? "allowed" : "refused");
++		q20_mdm_allow & Q20_MDM_ALLOW_MODE ? "allowed" : "refused",
++		q20_mdm_allow & Q20_MDM_ALLOW_IMS ? "allowed" : "refused");
+ 	if (q20_mdm_mode == Q20_MDM_DATA)
+ 		q20_bd_init();
+ 	return 0;

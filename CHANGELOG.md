@@ -40,6 +40,14 @@ are in UTC.
   `mode lte|auto` and `radio lpm|online` (through the kernel's QMUX device they need
   `q20_modem_allow=mode`; they change nothing that survives a modem restart) and `watch` (system
   information every 200 ms, printed when it changes).
+- Kernel, test configuration, first pieces for IMS: `rmnet1` on DMUX channel 1 for a second
+  packet data call, started on `/dev/smdcntl1` (patch 0131). On the phone its uplink works, but
+  the modem sends that call's downlink on channel 0, so replies arrive on `rmnet0` and are
+  delivered by address; `rmnet0` must be up. The boot word `q20_modem_allow=ims` (patch 0132)
+  lets UIM authenticate through for the USIM and IMS AKA contexts only, with exactly one RAND
+  and one AUTN. The kernel now refuses every QMI request that repeats a TLV type (patch 0133):
+  the value checks of 0130 read only the first copy, so a second copy could have asked for a
+  permanent setting.
 - Telephony note (`android/README.md`): on BB10, set the mobile network APN to your carrier's
   LTE APN (Settings > Network Connections > Mobile Network > APN) before starting Android. The
   modem's LTE attach uses it; with an APN the network does not know, the network refuses LTE and

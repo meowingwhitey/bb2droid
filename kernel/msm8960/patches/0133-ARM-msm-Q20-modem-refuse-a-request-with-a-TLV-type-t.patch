@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ARM: msm: Q20: modem: refuse a request with a TLV type twice
+
+q20_mdm_qmi_check() checked the values of a TLV by its first copy only.
+A request could carry a second TLV of the same type after an allowed
+one, for example NAS set system selection preference with the change
+duration 0x00 and then 0x01 (permanent), or DMS set operating mode with
+online and then offline.  Which copy the modem takes is not known, so
+the second one could carry a value the checks never saw.
+
+Any request in which a TLV type comes more than once is now refused
+with EPERM, for every service and message, CTL included, right after
+the TLV walk is checked and before the message is looked up in the
+allow-lists.  qmi-query and the RIL (q20-ril.c, qmi.c) build every
+request with each TLV type once, so nothing they send changes.
+---
+ arch/arm/mach-msm/board-q20-modem.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm/mach-msm/board-q20-modem.c b/arch/arm/mach-msm/board-q20-modem.c
+index 867e1b0..7b7c88d 100644
+--- a/arch/arm/mach-msm/board-q20-modem.c
++++ b/arch/arm/mach-msm/board-q20-modem.c
+@@ -473,7 +473,11 @@ static int q20_mdm_own_find(struct q20_mdm_ch *ch, u8 svc, u8 cid)
+  *   QMUX  if_type 1, length (u16, everything after if_type), flags 0, service, client
+  *   QMI   CTL:   flags 0 (request), transaction u8,  message u16, TLV length u16, TLVs
+  *         other: flags 0 (request), transaction u16, message u16, TLV length u16, TLVs
+- * The TLVs must fill the message exactly.  (service, message) must be in q20_mdm_allowed[];
++ * The TLVs must fill the message exactly, and no TLV type may come twice in one request, for
++ * any service and message, CTL included: which copy the modem takes is not known, so a second
++ * copy could carry a value the checks below never saw (e.g. a permanent change duration after
++ * an allowed one).  qmi-query and the RIL never repeat a TLV.  This is checked before the
++ * message is looked up.  (service, message) must be in q20_mdm_allowed[];
+  * a service message must use a client ID this file obtained itself, and so must CTL release
+  * client ID.  The messages that change state carry only the TLVs their callers send:
+  *   CTL 0x22  0x01 service, one of WDS, DMS, NAS, UIM, WDA
+@@ -494,6 +498,7 @@ static noinline int q20_mdm_qmi_check(struct q20_mdm_ch *ch, const u8 *b, size_t
+ 	unsigned long flags;
+ 	const u8 *v;
+ 	const char *need;
++	DECLARE_BITMAP(seen, 256) = { 0 };	/* TLV types met in this request */
+ 	size_t hdr, off;
+ 	unsigned i;
+ 	u16 l, l1;
+@@ -512,6 +517,9 @@ static noinline int q20_mdm_qmi_check(struct q20_mdm_ch *ch, const u8 *b, size_t
+ 	for (off = hdr; off < n; off += 3 + q20_le16(b + off + 1))
+ 		if (off + 3 > n || off + 3 + q20_le16(b + off + 1) > n)
+ 			return -EPROTO;
++	for (off = hdr; off < n; off += 3 + q20_le16(b + off + 1))
++		if (__test_and_set_bit(b[off], seen))
++			return -EPERM;	/* a TLV type twice: refused before any per-message check */
+ 	for (i = 0; i < ARRAY_SIZE(q20_mdm_allowed); i++)
+ 		if (q20_mdm_allowed[i].svc == *svc && q20_mdm_allowed[i].msg == *msg)
+ 			break;

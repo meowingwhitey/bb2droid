@@ -114,7 +114,8 @@ Test profile (--android --test, default target q20_android_test_defconfig)
     send) with the reviewed list. Patch 0118 (board-q20-bamdmux.c, q20_modem=data): its q20_bd_ functions are roots too,
     item 7 checks that q20_bd_w (the one A2 BAM writer) is called by board-q20-bamdmux.c alone and that nothing of it
     reaches SMSM writes, PIL or bam_dmux.c, item 8h compares q20_bd_wr_ok (the BAM registers q20_bd_w accepts: pipes 4
-    and 5, the EE 0 source mask, IRQ_CLR) with the reviewed list. Patch 0123 reads the modem's failure records in SMEM
+    and 5, the EE 0 source mask, IRQ_CLR) with the reviewed list; patch 0131 (rmnet1 on DMUX channel 1) shares those
+    pipes and leaves that list as it is. Patch 0123 reads the modem's failure records in SMEM
     (q20_bd_smem_text, item 8 SHARED_RAM row, read only, without smem_get_entry). MSM_SMD_PKT, MSM_RMNET, MSM_BAM_DMUX and
     MSM_RMNET_BAM must be off with it. q20_android_defconfig must not have it
   - CONFIG_Q20_CAMERA_PROBE=y (patch 0100, board-q20-camera.c): its functions are roots of item 7, its TLMM, clock, MMCC,
@@ -3065,12 +3066,17 @@ MODEM_QMI_ALLOWED = sorted(
     + [(0x03, m) for m in (0x20, 0x24, 0x34, 0x4D, 0x4F)]
     + [(0x0B, m) for m in (0x20, 0x21, 0x24, 0x2F)])
 # (q20_mdm_allowed_opt, not checked here, adds WMS and VOICE messages behind q20_modem_allow=wms/voice, and NAS 0x33 with
-# the mode preference until the next power cycle only behind q20_modem_allow=mode: patches 0124 and 0130.)
+# the mode preference until the next power cycle only behind q20_modem_allow=mode: patches 0124 and 0130. Patch 0132 adds
+# UIM 0x34 authenticate behind q20_modem_allow=ims, with the SIM application TLV (USIM or a slot-1 application by AID) and
+# the authentication data TLV only, the 3G (0x03) or IMS AKA (0x0B) context and the RAND/AUTN challenge; values checked in
+# q20_mdm_qmi_check. Patch 0133: q20_mdm_qmi_check refuses any request with a TLV type twice, for every service and
+# message, before these lists are looked at; not visible in the tables this item reads.)
 # Never allowed, whatever the review says: voice, SMS, CAT, PBM, LOC, SAR, QoS, AT, CSVT services; DMS set operating mode
 # (includes reset) and PIN operations; NAS scan/register/attach/selection writes; UIM writes, PIN, power; WDS profile writes.
+# UIM 0x34 authenticate is in the optional table only, never in the base list.
 MODEM_QMI_FORBIDDEN_SVC = (0x04, 0x05, 0x08, 0x09, 0x0A, 0x0C, 0x10, 0x11, 0x1D)
 MODEM_QMI_FORBIDDEN = [(0x02, m) for m in (0x27, 0x28, 0x29, 0x2A, 0x2E, 0x3A)] + [(0x03, m) for m in (0x21, 0x22, 0x23, 0x2A, 0x33)] \
-    + [(0x0B, m) for m in (0x22, 0x23, 0x25, 0x26, 0x27, 0x28, 0x30, 0x31)] + [(0x01, m) for m in (0x27, 0x28, 0x29)] \
+    + [(0x0B, m) for m in (0x22, 0x23, 0x25, 0x26, 0x27, 0x28, 0x30, 0x31, 0x34)] + [(0x01, m) for m in (0x27, 0x28, 0x29)] \
     + [(0x00, 0x20), (0x00, 0x26), (0x1A, 0x20), (0x01, 0xA2), (0x01, 0x00), (0x02, 0x00), (0x03, 0x00), (0x0B, 0x00)]
 
 
