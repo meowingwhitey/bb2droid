@@ -452,7 +452,18 @@ RAND/AUTN challenge of TS 31.102. No PIN, no file write, no GBA, no GSM algorith
 refuses any request in which a TLV type comes twice, for every service and message (CTL too),
 before the allow-lists are looked at: the value checks read the first copy, and a second copy
 (a permanent change duration after an allowed one, say) could otherwise reach the modem.
-qmi-query and the RIL never repeat a TLV.
+qmi-query and the RIL never repeat a TLV. Patch 0134 adds to the word `ims` a non-persistent
+IMS profile, made as stock BB10 makes the profile of its IMS PDN so that the network gives the
+P-CSCF by PCO: WDS create profile (0x0027) with exactly the profile type 3GPP (TLV 0x01 = 0) and
+persistent = 0 (TLV 0x8F), both required; the index of a successful answer then belongs to the
+open file that sent the request (read from the answers, as client IDs are). WDS modify profile
+(0x0028) and delete profile (0x0029) pass only for an index the file owns: modify with the PDP
+type (0x11), the APN name (0x14), the P-CSCF address request via PCO (0x1F) and the IM CN flag
+(0x22) only, no authentication, user name, password, QoS or TFT; delete with TLV 0x01 only. A
+file owns at most four. At the close the indexes are forgotten and nothing is sent (the modem
+drops non-persistent profiles at its next start). The modem's persistent profiles, the internet
+APN's among them, can never be named. `/proc/q20_modem` counts the profiles owned, made and
+deleted per channel.
 
 Fail-safe: a channel that leaves the OPENED state or loses its framing (a packet header with a
 length of 0 or above 65535) is stopped until the next boot; the BAM is never touched once the

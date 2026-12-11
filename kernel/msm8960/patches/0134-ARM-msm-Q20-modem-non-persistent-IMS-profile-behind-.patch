@@ -1,0 +1,355 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ARM: msm: Q20: modem: non-persistent IMS profile behind
+ q20_modem_allow=ims
+
+Stock BB10 does not start its IMS PDN by APN name.  It makes a
+non-persistent 3GPP profile (WDS create profile with persistent = 0),
+writes the APN, the PDP type, the P-CSCF address request via PCO and
+the IM CN flag into it (WDS modify profile), and starts the call with
+that profile index.  The network then gives the P-CSCF addresses in the
+PCO, and WDS get runtime settings reads them.  A call started by APN
+name alone asks for no P-CSCF.  The word ims (patch 0132) now also lets
+a client do the same, without changing the modem's stored profiles:
+
+- WDS create profile 0x0027 with exactly two TLVs, both required: the
+  profile type 0x01 = 0x00 (3GPP) and persistent 0x8F = 0x00.  The
+  modem drops such a profile at its next start.  The 3GPP index of a
+  successful answer (TLV 0x01) becomes owned by the open file that sent
+  the request, matched by client ID and transaction ID and read from
+  the answers under rx_lock, as client IDs are (patch 0120).
+- WDS modify profile 0x0028 with TLV 0x01 = {0x00, index} of a profile
+  the file owns, and only the PDP type 0x11 (IPv4, IPv6 or IPv4v6), the
+  APN name 0x14 (1 to 100 bytes), the P-CSCF address request via PCO
+  0x1F and the IM CN flag 0x22 (0 or 1 each).  No authentication, user
+  name, password, QoS, TFT, profile name or DNS TLV.
+- WDS delete profile 0x0029 with TLV 0x01 only, for a profile the file
+  owns; once it is sent the file no longer owns the index.
+
+A file owns or waits for at most four profiles.  When the file is
+closed its indexes are forgotten and nothing is sent.  The modem's
+persistent profiles, such as the one of the internet APN, are never
+owned, so they can be neither modified nor deleted.  Start network with
+TLV 0x31 was allowed for any index already.  The base allow-list does
+not change: the three messages are in q20_mdm_allowed_opt[], behind
+ims.
+
+The message IDs and TLV IDs are those of libqmi's WDS definition (Create
+Profile, Modify Profile, Delete Profile and their common TLVs); 0x8F
+(persistent) is not in libqmi and comes from Qualcomm's public WDS
+definition (wds_create_profile_req_msg_v01).  /proc/q20_modem prints
+per channel the profiles owned, made and deleted.
+---
+ arch/arm/mach-msm/board-q20-modem.c | 164 +++++++++++++++++++++++++++-
+ 1 file changed, 158 insertions(+), 6 deletions(-)
+
+diff --git a/arch/arm/mach-msm/board-q20-modem.c b/arch/arm/mach-msm/board-q20-modem.c
+index 7b7c88d..5716c87 100644
+--- a/arch/arm/mach-msm/board-q20-modem.c
++++ b/arch/arm/mach-msm/board-q20-modem.c
+@@ -94,6 +94,20 @@
+  * back to the file that sent the request.  Nothing else of UIM: no PIN, no file write, no GBA,
+  * MBMS or HTTP digest context, no GSM or CAVE algorithm run, no response by indication (0x10).
+  *
++ * The word ims also adds a non-persistent IMS profile, made the way stock BB10 makes one for its
++ * IMS PDN (so that the network gives the P-CSCF by PCO): WDS create profile (0x0027) with exactly
++ * the profile type 3GPP (0x01 = 0x00) and persistent (0x8F) = 0x00, both required; the 3GPP
++ * profile index of a successful answer (TLV 0x01) then belongs to the open file that sent the
++ * request (read from the answers, as client IDs are).  WDS modify profile (0x0028) and delete
++ * profile (0x0029) name the profile with TLV 0x01 (3GPP, index) and pass only for an index the
++ * file owns: modify with the PDP type (0x11: IPv4, IPv6 or IPv4v6), the APN name (0x14, 1-100
++ * bytes), the P-CSCF address request via PCO (0x1F) and the IM CN flag (0x22), each 0 or 1, and
++ * nothing else (no authentication, user name, password, QoS, TFT, name or DNS); delete with 0x01
++ * only, after which the file no longer owns the index.  A file owns, or waits for, at most
++ * Q20_MDM_PROFS of them.  At the close the indexes are forgotten and nothing is sent: the modem
++ * drops a non-persistent profile at its next start.  The modem's persistent profiles (the one
++ * of the internet APN) can never be named, so they are never changed.
++ *
+  * With q20_modem= other than off, /dev/mem refuses shared memory, the APCS
+  * IPC page and the A2 BAM (q20_devmem_ok(), called by drivers/char/mem.c),
+  * so a /dev/mem tool and this driver never share a channel.
+@@ -164,6 +178,7 @@
+ #define Q20_MDM_Q_PKTS		64				/* queued for a reader, oldest dropped beyond */
+ #define Q20_MDM_POLLOUT		256
+ #define Q20_MDM_CIDS		32				/* client IDs one file may hold */
++#define Q20_MDM_PROFS		4				/* non-persistent profiles one file may own or wait for */
+ #define Q20_MDM_MAX_PKT		2048				/* longest packet queued for a reader (the RIL's QMI_MAX_MSG) */
+ #define Q20_MDM_LONG_MAX	65535				/* longest packet read and dropped; beyond: framing lost */
+ 
+@@ -176,6 +191,8 @@
+ #define Q20_QMI_UIM	0x0B
+ #define Q20_QMI_WDA	0x1A
+ 
++#define Q20_WDS_3GPP	0x00		/* WDS profile type 3GPP */
++
+ #define Q20_MDM_ALLOW_WMS	(1 << 0)	/* q20_modem_allow=wms */
+ #define Q20_MDM_ALLOW_VOICE	(1 << 1)	/* q20_modem_allow=voice */
+ #define Q20_MDM_ALLOW_MODE	(1 << 2)	/* q20_modem_allow=mode */
+@@ -267,8 +284,13 @@ static struct q20_mdm_ch {
+ 	const char *why;		/* why it is broken */
+ 	u8 own_svc[Q20_MDM_CIDS], own_cid[Q20_MDM_CIDS];	/* client IDs the open file obtained */
+ 	unsigned own_n;
++	u8 prof_idx[Q20_MDM_PROFS];	/* 3GPP profile indexes the open file created (non-persistent) */
++	unsigned prof_n;
++	u8 prof_wait_cid[Q20_MDM_PROFS];	/* its create profile requests not answered yet: */
++	u16 prof_wait_txn[Q20_MDM_PROFS];	/* WDS client ID and transaction ID */
++	unsigned prof_wait_n;
+ 	unsigned long opens, tx_pkts, rx_pkts, rx_stale, rx_unread, rx_overflow, rx_long, refused, tx_full;
+-	unsigned long cids_got, cids_released, syncs;
++	unsigned long cids_got, cids_released, syncs, profs_made, profs_deleted;
+ } q20_mdm_ch[Q20_MDM_NCH];
+ 
+ static struct {
+@@ -396,6 +418,13 @@ static const struct { u8 svc; u16 msg; } q20_mdm_allowed[] = {
+  *                     mode; value checked there too)         power only
+  *   UIM      0x0034   authenticate (q20_modem_allow=ims;     0x01 SIM application, 0x02 context
+  *                     values checked there too)              and challenge (both required)
++ *   WDS      0x0027   create profile (q20_modem_allow=ims;   0x01 profile type 3GPP, 0x8F
++ *                     values checked there too)              persistent = 0 (both required)
++ *   WDS      0x0028   modify profile (q20_modem_allow=ims;   0x01 3GPP profile; 0x11 PDP type,
++ *                     only a profile this file created)      0x14 APN name, 0x1F P-CSCF address
++ *                                                            via PCO, 0x22 IM CN flag
++ *   WDS      0x0029   delete profile (q20_modem_allow=ims;   0x01 3GPP profile
++ *                     only a profile this file created)
+  *
+  * CTL get client ID (0x22) then also accepts WMS or VOICE.  Not here: WMS reset, delivery setting (0x32),
+  * delete (0x24), modify tag, set memory status (0x3B), set primary client, set SMSC address (0x35:
+@@ -424,6 +453,9 @@ static const struct {
+ 	{ Q20_QMI_NAS, 0x0033, Q20_MDM_ALLOW_MODE, "\x11\x17", "\x11\x17" },
+ 	{ Q20_QMI_DMS, 0x002E, Q20_MDM_ALLOW_MODE, "\x01", "\x01" },
+ 	{ Q20_QMI_UIM, 0x0034, Q20_MDM_ALLOW_IMS, "\x01\x02", "\x01\x02" },
++	{ Q20_QMI_WDS, 0x0027, Q20_MDM_ALLOW_IMS, "\x01\x8F", "\x01\x8F" },
++	{ Q20_QMI_WDS, 0x0028, Q20_MDM_ALLOW_IMS, "\x01\x11\x14\x1F\x22", "\x01" },
++	{ Q20_QMI_WDS, 0x0029, Q20_MDM_ALLOW_IMS, "\x01", "\x01" },
+ };
+ 
+ static u16 q20_le16(const u8 *p)
+@@ -468,6 +500,32 @@ static int q20_mdm_own_find(struct q20_mdm_ch *ch, u8 svc, u8 cid)
+ 	return -1;
+ }
+ 
++/* 3GPP profile indexes this file created through WDS create profile (rx_lock held). */
++static int q20_mdm_prof_find(struct q20_mdm_ch *ch, u8 idx)
++{
++	unsigned i;
++
++	for (i = 0; i < ch->prof_n; i++)
++		if (ch->prof_idx[i] == idx)
++			return i;
++	return -1;
++}
++
++/* A create profile request of this file is no longer waited for (answered, or not sent; rx_lock held). */
++static bool q20_mdm_prof_unwait(struct q20_mdm_ch *ch, u8 cid, u16 txn)
++{
++	unsigned i;
++
++	for (i = 0; i < ch->prof_wait_n; i++)
++		if (ch->prof_wait_cid[i] == cid && ch->prof_wait_txn[i] == txn) {
++			ch->prof_wait_n--;
++			ch->prof_wait_cid[i] = ch->prof_wait_cid[ch->prof_wait_n];
++			ch->prof_wait_txn[i] = ch->prof_wait_txn[ch->prof_wait_n];
++			return true;
++		}
++	return false;
++}
++
+ /*
+  * One QMUX message from a control point with one QMI request:
+  *   QMUX  if_type 1, length (u16, everything after if_type), flags 0, service, client
+@@ -487,7 +545,9 @@ static int q20_mdm_own_find(struct q20_mdm_ch *ch, u8 svc, u8 cid)
+  *   WDS 0x21  0x01 packet data handle (no 0x10 autoconnect)
+  *   WDS 0x4D  0x01 IP family
+  * With q20_modem_allow=, CTL 0x22 also takes WMS or VOICE, and q20_mdm_allowed_opt[] adds its
+- * messages with their TLV rules.
++ * messages with their TLV rules.  With ims, WDS 0x27 must make a non-persistent 3GPP profile
++ * (and the file may own or wait for at most Q20_MDM_PROFS), and WDS 0x28 and 0x29 must name a
++ * 3GPP profile this file created (q20_mdm_rx_prof() records them from the answers).
+  * CTL 0x27 (sync: releases every client of the port, BB10's too) is allowed and logged.
+  * Returns 0, -EPERM (not allowed) or -EPROTO (malformed); *rel is set to the index of the
+  * own client ID a release gives back, or -1.
+@@ -574,6 +634,35 @@ static noinline int q20_mdm_qmi_check(struct q20_mdm_ch *ch, const u8 *b, size_t
+ 		if (n - hdr != 3 + l1 + 3 + l)
+ 			return -EPERM;
+ 	}
++	if (*svc == Q20_QMI_WDS && *msg == 0x0027) {
++		/* Profile type 3GPP and persistent = 0: the modem drops the profile at its next start. */
++		v = q20_mdm_tlv(b, hdr, n, 0x01, &l);
++		if (!v || l != 1 || v[0] != Q20_WDS_3GPP)
++			return -EPERM;
++		v = q20_mdm_tlv(b, hdr, n, 0x8F, &l);
++		if (!v || l != 1 || v[0] != 0x00)
++			return -EPERM;
++	}
++	if (*svc == Q20_QMI_WDS && (*msg == 0x0028 || *msg == 0x0029)) {
++		/* A 3GPP profile (whether this file created it is checked below, under the lock); PDP type
++		 * IPv4 (0), IPv6 (2) or IPv4v6 (3); an APN name of 1-100 bytes; P-CSCF address via PCO
++		 * and IM CN flag 0 or 1.  (Delete may carry 0x01 only: q20_mdm_allowed_opt[].) */
++		v = q20_mdm_tlv(b, hdr, n, 0x01, &l);
++		if (!v || l != 2 || v[0] != Q20_WDS_3GPP)
++			return -EPERM;
++		v = q20_mdm_tlv(b, hdr, n, 0x11, &l);
++		if (v && (l != 1 || (v[0] != 0x00 && v[0] != 0x02 && v[0] != 0x03)))
++			return -EPERM;
++		v = q20_mdm_tlv(b, hdr, n, 0x14, &l);
++		if (v && (l < 1 || l > 100))
++			return -EPERM;
++		v = q20_mdm_tlv(b, hdr, n, 0x1F, &l);
++		if (v && (l != 1 || v[0] > 0x01))
++			return -EPERM;
++		v = q20_mdm_tlv(b, hdr, n, 0x22, &l);
++		if (v && (l != 1 || v[0] > 0x01))
++			return -EPERM;
++	}
+ 	if (*svc == Q20_QMI_CTL && (*msg == 0x0022 || *msg == 0x0023) && !q20_mdm_tlvs_only(b, hdr, n, "\x01", 1))
+ 		return -EPERM;
+ 	if (*svc == Q20_QMI_CTL && *msg == 0x0022) {
+@@ -587,6 +676,11 @@ static noinline int q20_mdm_qmi_check(struct q20_mdm_ch *ch, const u8 *b, size_t
+ 	if (*svc != Q20_QMI_CTL) {
+ 		if (q20_mdm_own_find(ch, *svc, b[5]) < 0)
+ 			rc = -EPERM;	/* a client ID this file did not get (BB10's, or another file's) */
++		else if (*svc == Q20_QMI_WDS && *msg == 0x0027 && ch->prof_n + ch->prof_wait_n >= Q20_MDM_PROFS)
++			rc = -EPERM;	/* the file owns or waits for Q20_MDM_PROFS profiles already */
++		else if (*svc == Q20_QMI_WDS && (*msg == 0x0028 || *msg == 0x0029) &&
++			 (!(v = q20_mdm_tlv(b, hdr, n, 0x01, &l)) || l != 2 || q20_mdm_prof_find(ch, v[1]) < 0))
++			rc = -EPERM;	/* not a profile this file created (the internet APN's, another file's) */
+ 	} else if (*msg == 0x0023) {
+ 		v = q20_mdm_tlv(b, hdr, n, 0x01, &l);
+ 		if (!v || l != 2 || (*rel = q20_mdm_own_find(ch, v[0], v[1])) < 0)
+@@ -707,6 +801,31 @@ static void q20_mdm_rx_cid(struct q20_mdm_ch *ch, const u8 *b, u32 n)
+ 	ch->cids_got++;
+ }
+ 
++/*
++ * A WDS create profile answer to a request this file sent (q20_modem_allow=ims; matched by client
++ * ID and transaction ID): the 3GPP profile index of a successful answer (TLV 0x01) becomes the
++ * file's own, so that it may modify and delete that profile and no other.
++ */
++static void q20_mdm_rx_prof(struct q20_mdm_ch *ch, const u8 *b, u32 n)
++{
++	const u8 *v;
++	u16 l;
++
++	if (!ch->prof_wait_n || n < 13 || b[0] != 0x01 || b[3] != 0x80 || b[4] != Q20_QMI_WDS ||
++	    (b[6] & 0x06) != 0x02 || q20_le16(b + 9) != 0x0027 || q20_le16(b + 11) != n - 13)
++		return;
++	if (!q20_mdm_prof_unwait(ch, b[5], q20_le16(b + 7)))
++		return;		/* not the answer to a request of this file */
++	v = q20_mdm_tlv(b, 13, n, 0x02, &l);
++	if (!v || l < 4 || q20_le16(v))
++		return;		/* no result TLV, or a failure: no profile was made */
++	v = q20_mdm_tlv(b, 13, n, 0x01, &l);
++	if (!v || l != 2 || v[0] != Q20_WDS_3GPP || q20_mdm_prof_find(ch, v[1]) >= 0 || ch->prof_n >= Q20_MDM_PROFS)
++		return;
++	ch->prof_idx[ch->prof_n++] = v[1];
++	ch->profs_made++;
++}
++
+ /*
+  * A header of len bytes (1-Q20_MDM_LONG_MAX) was read.  A packet the reader gets has its
+  * buffer from here on (GFP_ATOMIC; none: counted unread); a stale or long one has none and is
+@@ -750,6 +869,7 @@ static void q20_mdm_rx_done(struct q20_mdm_ch *ch, bool drop)
+ 		return;
+ 	}
+ 	q20_mdm_rx_cid(ch, p->data, p->len);
++	q20_mdm_rx_prof(ch, p->data, p->len);
+ 	if (ch->q_n >= Q20_MDM_Q_PKTS) {
+ 		struct q20_mdm_pkt *old = list_first_entry(&ch->q, struct q20_mdm_pkt, list);
+ 
+@@ -1040,6 +1160,7 @@ static int q20_mdm_open(struct inode *inode, struct file *f)
+ 		spin_lock_irqsave(&ch->rx_lock, flags);
+ 		q20_mdm_q_flush(ch);		/* what a previous opener left */
+ 		ch->own_n = 0;			/* this file has obtained no client ID yet */
++		ch->prof_n = ch->prof_wait_n = 0;	/* and created no profile */
+ 		ch->open = true;
+ 		spin_unlock_irqrestore(&ch->rx_lock, flags);
+ 		ch->opens++;
+@@ -1100,6 +1221,9 @@ static int q20_mdm_release(struct inode *inode, struct file *f)
+ 	mutex_lock(&q20mdm.lock);
+ 	spin_lock_irqsave(&ch->rx_lock, flags);
+ 	ch->open = false;
++	/* The profiles the file created are forgotten, nothing is sent: they are non-persistent, and
++	 * the modem drops them at its next start. */
++	ch->prof_n = ch->prof_wait_n = 0;
+ 	q20_mdm_q_flush(ch);
+ 	spin_unlock_irqrestore(&ch->rx_lock, flags);
+ 	mutex_unlock(&q20mdm.lock);
+@@ -1168,6 +1292,17 @@ static ssize_t q20_mdm_write(struct file *f, const char __user *buf, size_t coun
+ 		kfree(b);
+ 		return rc;
+ 	}
++	if (svc == Q20_QMI_WDS && msg == 0x0027) {
++		/* Wait for the answer from before the request goes out: it may be read at once, by the
++		 * interrupt on the other core.  Room was checked (only this writer adds, under wlock). */
++		spin_lock_irqsave(&ch->rx_lock, flags);
++		if (ch->prof_wait_n < Q20_MDM_PROFS) {
++			ch->prof_wait_cid[ch->prof_wait_n] = b[5];
++			ch->prof_wait_txn[ch->prof_wait_n] = q20_le16(b + 7);
++			ch->prof_wait_n++;
++		}
++		spin_unlock_irqrestore(&ch->rx_lock, flags);
++	}
+ 	for (;;) {
+ 		rc = q20_mdm_tx(ch, b, count);
+ 		if (rc != -EAGAIN || (f->f_flags & O_NONBLOCK))
+@@ -1197,6 +1332,23 @@ static ssize_t q20_mdm_write(struct file *f, const char __user *buf, size_t coun
+ 		if (msg == 0x0027)
+ 			pr_info("%s: CTL sync sent: the modem releases every client ID of this port, BB10's too\n", ch->name);
+ 	}
++	if (svc == Q20_QMI_WDS && (msg == 0x0027 || msg == 0x0029)) {
++		const u8 *v;
++		u16 l;
++		int i;
++
++		spin_lock_irqsave(&ch->rx_lock, flags);
++		if (msg == 0x0027 && rc != count)
++			q20_mdm_prof_unwait(ch, b[5], q20_le16(b + 7));		/* not sent: no answer comes */
++		else if (msg == 0x0029 && rc == count && (v = q20_mdm_tlv(b, 13, count, 0x01, &l)) && l == 2 &&
++			 (i = q20_mdm_prof_find(ch, v[1])) >= 0) {
++			/* Deleted: the file no longer owns the index. */
++			ch->prof_n--;
++			ch->prof_idx[i] = ch->prof_idx[ch->prof_n];
++			ch->profs_deleted++;
++		}
++		spin_unlock_irqrestore(&ch->rx_lock, flags);
++	}
+ 	mutex_unlock(&ch->wlock);
+ 	kfree(b);
+ 	return rc;
+@@ -1258,7 +1410,7 @@ static int q20_mdm_proc_show(struct seq_file *m, void *v)
+ 	if (q20mdm.smsm && q20mdm.smsm_n > SMSM_MODEM_STATE)
+ 		seq_printf(m, "smsm: apps 0x%08x modem 0x%08x (read only)\n",
+ 			   __raw_readl(q20mdm.smsm + SMSM_APPS_STATE), __raw_readl(q20mdm.smsm + SMSM_MODEM_STATE));
+-	seq_puts(m, "dev        channel      cid  fifo apps     modem    to_modem from_modem us      opens tx    rx    stale unread overflow long refused full clients(held/got/released) syncs\n");
++	seq_puts(m, "dev        channel      cid  fifo apps     modem    to_modem from_modem us      opens tx    rx    stale unread overflow long refused full clients(held/got/released) syncs profiles(owned/made/deleted)\n");
+ 	for (i = 0; i < Q20_MDM_NCH; i++) {
+ 		struct q20_mdm_ch *ch = &q20_mdm_ch[i];
+ 		struct q20_mdm_shared __iomem *s = ch->sh;
+@@ -1267,7 +1419,7 @@ static int q20_mdm_proc_show(struct seq_file *m, void *v)
+ 			seq_printf(m, "smdcntl%-3d %-12s not in the channel table, or not a usable packet channel\n", i, q20_mdm_names[i]);
+ 			continue;
+ 		}
+-		seq_printf(m, "smdcntl%-3d %-12s %-4u %-4u %-8s %-8s %-8u %-10u %-7s %-5lu %-5lu %-5lu %-5lu %-6lu %-8lu %-4lu %-7lu %-4lu %u/%lu/%lu %lu%s%s\n",
++		seq_printf(m, "smdcntl%-3d %-12s %-4u %-4u %-8s %-8s %-8u %-10u %-7s %-5lu %-5lu %-5lu %-5lu %-6lu %-8lu %-4lu %-7lu %-4lu %u/%lu/%lu %-5lu %u/%lu/%lu%s%s\n",
+ 			   i, ch->name, ch->cid, ch->fifo_size,
+ 			   q20_mdm_ss(q20_mdm_rd(&s->ch0.state)), q20_mdm_ss(q20_mdm_rd(&s->ch1.state)),
+ 			   (q20_mdm_rd(&s->ch0.head) - q20_mdm_rd(&s->ch0.tail)) & (ch->fifo_size - 1),
+@@ -1275,7 +1427,7 @@ static int q20_mdm_proc_show(struct seq_file *m, void *v)
+ 			   ch->broken ? "broken" : ch->open ? "open" : ch->adopted ? "adopted" : "-",
+ 			   ch->opens, ch->tx_pkts, ch->rx_pkts, ch->rx_stale, ch->rx_unread, ch->rx_overflow, ch->rx_long,
+ 			   ch->refused, ch->tx_full, ch->own_n, ch->cids_got, ch->cids_released, ch->syncs,
+-			   ch->why ? ": " : "", ch->why ? ch->why : "");
++			   ch->prof_n, ch->profs_made, ch->profs_deleted, ch->why ? ": " : "", ch->why ? ch->why : "");
+ 	}
+ 	q20_bd_proc_show(m);
+ 	return 0;
+@@ -1403,7 +1555,7 @@ static int __init q20_mdm_init(void)
+ 	register_reboot_notifier(&q20_mdm_reboot_nb);
+ 	pr_info("%d of the %d QMUX control channels found; /dev/smdcntl0-9 adopt theirs at the first open (nothing written before)\n",
+ 		found, Q20_MDM_NCH);
+-	pr_info("SMS (WMS) %s, call control (VOICE) %s, mode preference until power cycle and low power/online (NAS, DMS) %s, SIM authentication for IMS (UIM) %s (q20_modem_allow=)\n",
++	pr_info("SMS (WMS) %s, call control (VOICE) %s, mode preference until power cycle and low power/online (NAS, DMS) %s, SIM authentication and a non-persistent profile for IMS (UIM, WDS) %s (q20_modem_allow=)\n",
+ 		q20_mdm_allow & Q20_MDM_ALLOW_WMS ? "allowed" : "refused",
+ 		q20_mdm_allow & Q20_MDM_ALLOW_VOICE ? "allowed" : "refused",
+ 		q20_mdm_allow & Q20_MDM_ALLOW_MODE ? "allowed" : "refused",

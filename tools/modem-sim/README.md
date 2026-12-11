@@ -114,9 +114,26 @@ and `data` with `-c` end with rc 8 `kernel_owns_channel`) and `/dev/smdcntl0` is
 ### data
 
 ```
-qmi-query data [-c DATAn_CNTL | -d /dev/smdcntlN] (-p N | -a APN) [-f 4|6] [-i IFACE] [-o ENV]
+qmi-query data [-c DATAn_CNTL | -d /dev/smdcntlN] (-p N | -a APN [-I]) [-f 4|6] [-i IFACE] [-o ENV]
                [-l auto|keep|ip|ethernet] [-s] [-H seconds] [-P seconds] [-t ms]
 ```
+
+`-I` (IMS profile, with `-a` only) gets the P-CSCF the way stock BB10 does, without writing the
+modem's settings. It needs the kernel's boot word `q20_modem_allow=ims` (patch 0134), which lets
+these profile messages through only for a profile the same open device created. Before anything
+is changed it reads the profile list and each profile's APN (read only) and stops with rc 8
+`apn_in_stored_profile` when a profile already has the APN of `-a` (the modem does not say
+whether a profile is persistent, so each one counts as stored; a profile a killed run left counts
+too, until the modem's next start), with rc 8 `call_already_up` when a call is up on the port,
+and with rc 10 `profiles_unreadable` when the list or a profile cannot be read. Otherwise it
+creates a 3GPP profile with persistent = 0 (WDS create profile; the modem drops it at its next
+start), sets in it the APN, the PDP type (`-f 4` IPv4, `-f 6` IPv6, none IPv4v6), the P-CSCF
+address request via PCO and the IM CN flag (WDS modify profile), and starts the call with that
+profile's index. Once the call is up the P-CSCF addresses the network gave go to `ENV` only:
+`PCSCF4`, `PCSCF6` and `PCSCF_FQDN`, comma-separated lists (maybe empty; a domain name only when
+it is letters, digits, `.` and `-`); the output shows their counts (`pcscf4=`, `pcscf6=`,
+`pcscf_names=` of the `runtime` line). At the end the call is stopped and the profile deleted
+(WDS delete profile). The three profile messages are on qmi-query's allow-list only in this mode.
 
 Binds to the data call already up on the port (BB10's), or starts one on the profile (`-p`, or the
 3GPP profile whose APN is `-a`); writes the call's settings to `ENV` (a plain name in
@@ -146,9 +163,9 @@ start with `QMIQ`; the last is `QMIQ RESULT rc=<n> <word>`:
 | 5 | `channel_not_open` | one half of the channel is not `opened`; nothing written |
 | 6 | `desync`, `desync_before_first_question`, `indexes_out_of_range` | the modem's half holds something that is not a packet; no question sent |
 | 7 | `no_answer` | the modem did not answer in time |
-| 8 | `refused`, `kernel_owns_channel` | a message not on the allow-list (only reachable in the host build's test); `/dev/mem` while the kernel owns the channels, or no `/dev/smdcntl0` then |
+| 8 | `refused`, `kernel_owns_channel`, `apn_in_stored_profile`, `call_already_up` | a message not on the allow-list (only reachable in the host build's test); `/dev/mem` while the kernel owns the channels, or no `/dev/smdcntl0` then; `data -I`: a profile has the APN, or a call is up on the port (nothing changed) |
 | 9 | `no_room` | the FIFO toward the modem is full |
-| 10 | `qmi_failure` | an answer carried a QMI error (printed as `result=failure error=<n>`) or could not be decoded |
+| 10 | `qmi_failure`, `profiles_unreadable`, `ims_profile_failed` | an answer carried a QMI error (printed as `result=failure error=<n>`) or could not be decoded; `data -I`: the profiles could not be read (nothing changed), or the profile could not be created or set up (one created is deleted again) |
 
 ### mode, radio, watch
 

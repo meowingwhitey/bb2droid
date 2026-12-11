@@ -52,6 +52,8 @@
 // version info, get client ID and release client ID, and the questions of the items. A client ID is
 // asked for each service used and given back at the end. No message that changes the modem's
 // state, its settings, the SIM or the network is in the list, and qmi_send() refuses any other.
+// (The data, mode and radio commands add their own messages, each only while it runs; data -I
+// adds WDS create, modify and delete profile for one non-persistent profile of its own.)
 //
 // Output carries no identifier: nothing the modem sends is printed as text. Every printed
 // value is a word from this file or a number of at most six digits; a longer number prints as
@@ -868,6 +870,18 @@ static int mode_mode;
 static const struct allowed ALLOW_RADIO[] = { { SVC_DMS, RADIO_DMS_SET_OPERATING_MODE } };
 static int radio_mode;
 
+// The IMS profile of data -I (ims_mode): WDS create profile (profile type 3GPP and persistent = 0
+// only, so the modem drops the profile at its next start), modify profile (that profile only:
+// PDP type, APN, P-CSCF address via PCO, IM CN flag) and delete profile (that profile only). The
+// kernel's word ims (patch 0134) lets them through for a profile the same open file created.
+#define IMS_WDS_CREATE_PROFILE 0x0027
+#define IMS_WDS_MODIFY_PROFILE 0x0028
+#define IMS_WDS_DELETE_PROFILE 0x0029
+static const struct allowed ALLOW_IMS[] = {
+    { SVC_WDS, IMS_WDS_CREATE_PROFILE }, { SVC_WDS, IMS_WDS_MODIFY_PROFILE }, { SVC_WDS, IMS_WDS_DELETE_PROFILE },
+};
+static int ims_mode;
+
 static int allowed(u8 svc, u16 msg)
 {
     for (u32 i = 0; i < COUNT(ALLOW); i++)
@@ -882,13 +896,16 @@ static int allowed(u8 svc, u16 msg)
     for (u32 i = 0; radio_mode && i < COUNT(ALLOW_RADIO); i++)
         if (ALLOW_RADIO[i].svc == svc && ALLOW_RADIO[i].msg == msg)
             return 1;
+    for (u32 i = 0; ims_mode && i < COUNT(ALLOW_IMS); i++)
+        if (ALLOW_IMS[i].svc == svc && ALLOW_IMS[i].msg == msg)
+            return 1;
     return 0;
 }
 
 // Builds and writes one request: QMUX header, then the CTL or service header and the TLVs.
 static int qmi_send(u8 svc, u8 client, u16 msg, const u8 *tlvs, u32 tlv_len, u16 *txn_out)
 {
-    u8 m[64];
+    u8 m[160]; // the longest: modify profile with an APN of 100 characters (133 bytes)
     u32 n = 0, i, hdr = svc == SVC_CTL ? 6u : 7u;
     if (!allowed(svc, msg)) {
         o_begin("refused");
@@ -2015,15 +2032,24 @@ static int cmd_query(const char *chname, const struct item **list, u32 n)
 // ---------------------------------------------------------------------------------------------
 // data: start or bind a data call, write its settings to a file, set up the interface, keep it
 
+#define PCSCF_MAX 6         // addresses of each family kept (the modem's lists hold at most 6)
+#define PCSCF_NAMES_MAX 4   // P-CSCF domain names kept
+#define PCSCF_NAME_LEN 253  // the longest domain name (RFC 1035)
+
 struct call {
     u32 ipv4, mask4, gw4, dns4[2];
     u8 ipv6[16], prefix6, gw6[16], dns6[2][16];
     int has6, has_gw6, ndns6;
     u32 mtu, family, profile;
     char apn[64];
+    // P-CSCF of the call (runtime settings 0x23 IPv4 list, 0x2E IPv6 list, 0x24 domain names):
+    // written to the settings file of data -I only, never printed.
+    u32 pcscf4[PCSCF_MAX], npcscf4, npcscf6, npcscf_names;
+    u8 pcscf6[PCSCF_MAX][16];
+    char pcscf_name[PCSCF_NAMES_MAX][PCSCF_NAME_LEN + 1];
 };
 
-static char ebuf[1024];
+static char ebuf[3072];
 static u32 elen;
 
 static void e_s(const char *t)
@@ -2111,7 +2137,60 @@ static void parse_call(const struct answer *a, struct call *c)
     if ((v = tlv_find(a, 0x14, &l)) != 0)
         for (i = 0; i < l && i + 1u < sizeof(c->apn) && v[i] > ' ' && v[i] < 0x7F; i++)
             c->apn[i] = (char)v[i];
+    // P-CSCF lists (Qualcomm's WDS definition, wds_get_runtime_settings_resp_msg_v01): each a count
+    // byte, then IPv4 addresses as u32 little endian (0x23), IPv6 addresses of 16 bytes (0x2E),
+    // domain names as a u16 length and the name (0x24). A list cut short is read as far as it goes.
+    if ((v = tlv_find(a, 0x23, &l)) != 0 && l >= 1u)
+        for (i = 0; i < v[0] && 1u + 4u * (i + 1u) <= l && c->npcscf4 < PCSCF_MAX; i++)
+            if (le32(v + 1 + 4u * i))
+                c->pcscf4[c->npcscf4++] = le32(v + 1 + 4u * i);
+    if ((v = tlv_find(a, 0x2E, &l)) != 0 && l >= 1u)
+        for (i = 0; i < v[0] && 1u + 16u * (i + 1u) <= l && c->npcscf6 < PCSCF_MAX; i++)
+            memcpy(c->pcscf6[c->npcscf6++], v + 1 + 16u * i, 16);
+    if ((v = tlv_find(a, 0x24, &l)) != 0 && l >= 1u) {
+        u32 off = 1;
+        for (i = 0; i < v[0] && off + 2u <= l; i++) {
+            u32 n = le16(v + off), k, ok = n > 0 && n <= PCSCF_NAME_LEN && off + 2u + n <= l;
+            // A name goes into the file only as letters, digits, '.' and '-': nothing else can
+            // reach a line of it.
+            for (k = 0; ok && k < n; k++) {
+                u8 ch = v[off + 2u + k];
+                ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' ||
+                     ch == '-';
+            }
+            if (ok && c->npcscf_names < PCSCF_NAMES_MAX) {
+                memcpy(c->pcscf_name[c->npcscf_names], v + off + 2u, n);
+                c->pcscf_name[c->npcscf_names++][n] = 0;
+            }
+            off += 2u + n;
+        }
+    }
 }
+
+// Writes the P-CSCF lists of data -I to the settings file (comma-separated, maybe empty).
+static void e_pcscf(const struct call *c)
+{
+    e_s("\nPCSCF4=");
+    for (u32 i = 0; i < c->npcscf4; i++) {
+        if (i)
+            e_s(",");
+        e_ip4(c->pcscf4[i]);
+    }
+    e_s("\nPCSCF6=");
+    for (u32 i = 0; i < c->npcscf6; i++) {
+        if (i)
+            e_s(",");
+        e_ip6(c->pcscf6[i]);
+    }
+    e_s("\nPCSCF_FQDN=");
+    for (u32 i = 0; i < c->npcscf_names; i++) {
+        if (i)
+            e_s(",");
+        e_s(c->pcscf_name[i]);
+    }
+}
+
+static int env_pcscf; // data -I: the settings file carries the P-CSCF lines
 
 // The settings file: KEY=value lines with the real addresses, for the interface set-up and the
 // Android side. Written to <path>.tmp, then renamed. Never printed.
@@ -2168,6 +2247,8 @@ static void write_env(const char *path, const char *state, const char *port, con
                 e_ip6(c->dns6[i]);
             }
         }
+        if (env_pcscf)
+            e_pcscf(c);
     }
     e_s("\nUPDATED=");
     e_u(now_ms() / 1000u);
@@ -2323,8 +2404,10 @@ static void iface_set(const char *iface, int llp, int up, const struct call *c)
 }
 #endif
 
-// The 3GPP profile whose APN is apn, or -1. Prints the profiles it looked at, masked.
-static int find_profile(const char *apn)
+// The 3GPP profile whose APN is apn, or -1; -2 when the list cannot be read, or (strict) when the
+// list is longer than this reads or a profile's settings cannot be read. Read only. Prints the
+// profiles it looked at, masked.
+static int find_profile(const char *apn, int strict)
 {
     struct answer a;
     static const u8 list_req[] = { 0x10, 0x01, 0x00, 0x00 };
@@ -2332,20 +2415,25 @@ static int find_profile(const char *apn)
     u32 n = 0, l, i, off = 1;
     if (ask(SVC_WDS, clients[SVC_WDS], WDS_GET_PROFILE_LIST, list_req, sizeof(list_req), &a) ||
         qmi_result("profiles", &a))
-        return -1;
+        return -2;
     const u8 *v = tlv_find(&a, 0x01, &l);
     if (!v || l < 1u)
-        return -1;
+        return -2;
     for (i = 0; i < v[0] && off + 3u <= l && n < sizeof(idx); i++) {
         if (v[off] == 0)
             idx[n++] = v[off + 1];
         off += 3u + v[off + 2];
     }
+    if (strict && i < v[0])
+        return -2;
     for (i = 0; i < n; i++) {
         u8 req[5] = { 0x01, 0x02, 0x00, 0x00, idx[i] };
         if (ask(SVC_WDS, clients[SVC_WDS], WDS_GET_PROFILE_SETTINGS, req, sizeof(req), &a) ||
-            qmi_result("profile_settings", &a))
+            qmi_result("profile_settings", &a)) {
+            if (strict)
+                return -2;
             continue;
+        }
         const u8 *p = tlv_find(&a, 0x14, &l);
         u32 k = 0;
         while (p && k < l && apn[k] && (p[k] | 0x20) == (apn[k] | 0x20))
@@ -2386,6 +2474,76 @@ static int apn_ok(const char *p)
             return 0;
     }
     return k > 0;
+}
+
+// data -I: a non-persistent 3GPP profile for the IMS call, as stock BB10 makes one for its IMS PDN
+// (WDS create profile with profile type 3GPP and persistent = 0, then modify profile with the PDP
+// type, the APN, the P-CSCF address request via PCO and the IM CN flag; TLV numbers of libqmi's WDS
+// definition, 0x8F of Qualcomm's). The network then gives the P-CSCF in the PCO of the call. The
+// modem drops the profile at its next start; the profile is deleted at the end of the run. Returns
+// its index, or -1 (a line printed; nothing left behind).
+static int ims_profile_create(const char *apn, u32 family)
+{
+    struct answer a;
+    static const u8 create[] = { 0x01, 0x01, 0x00, 0x00,   // profile type 3GPP
+                                 0x8F, 0x01, 0x00, 0x00 }; // persistent: no
+    u8 t[5 + 4 + 3 + APN_MAX + 4 + 4];
+    u32 n = 0, k = 0, l;
+    const u8 *v;
+    if (ask(SVC_WDS, clients[SVC_WDS], IMS_WDS_CREATE_PROFILE, create, sizeof(create), &a) ||
+        qmi_result("ims_profile", &a) || !(v = tlv_find(&a, 0x01, &l)) || l < 2u || v[0] != 0x00) {
+        o_begin("data ims_profile=create_failed");
+        o_end();
+        return -1;
+    }
+    u8 idx = v[1];
+    o_begin("data ims_profile=created");
+    o_kv_u("index", idx);
+    o_kv_s("persistent", "no");
+    o_end();
+    while (apn[k] && k < APN_MAX)
+        k++;
+    t[n++] = 0x01; // the profile: 3GPP, index
+    t[n++] = 2;
+    t[n++] = 0;
+    t[n++] = 0x00;
+    t[n++] = idx;
+    t[n++] = 0x11; // PDP type: IPv4 (0), IPv6 (2), IPv4v6 (3)
+    t[n++] = 1;
+    t[n++] = 0;
+    t[n++] = family == 4u ? 0x00 : family == 6u ? 0x02 : 0x03;
+    t[n++] = 0x14; // APN name
+    t[n++] = (u8)k;
+    t[n++] = 0;
+    for (u32 i = 0; i < k; i++)
+        t[n++] = (u8)apn[i];
+    t[n++] = 0x1F; // P-CSCF address request via PCO: yes
+    t[n++] = 1;
+    t[n++] = 0;
+    t[n++] = 0x01;
+    t[n++] = 0x22; // IM CN flag: yes
+    t[n++] = 1;
+    t[n++] = 0;
+    t[n++] = 0x01;
+    int rc = ask(SVC_WDS, clients[SVC_WDS], IMS_WDS_MODIFY_PROFILE, t, n, &a);
+    if (!rc)
+        rc = qmi_result("ims_profile", &a);
+    o_begin("data ims_profile=");
+    o_s(rc ? "modify_failed" : "set");
+    o_kv_u("index", idx);
+    o_kv_s("pdp", family == 4u ? "ipv4" : family == 6u ? "ipv6" : "ipv4v6");
+    o_kv_s("pcscf_by_pco", "yes");
+    o_kv_s("imcn", "yes");
+    o_end();
+    if (rc) {
+        u8 d[5] = { 0x01, 0x02, 0x00, 0x00, idx };
+        int r = rc == RC_DESYNC ? rc : ask(SVC_WDS, clients[SVC_WDS], IMS_WDS_DELETE_PROFILE, d, sizeof(d), &a);
+        o_begin("data ims_profile=deleted");
+        o_kv_s("result", r ? "no_answer" : qmi_result("ims_profile", &a) ? "failure" : "ok");
+        o_end();
+        return -1;
+    }
+    return idx;
 }
 
 // Start the call with a 3GPP profile index, or with the APN name alone when profile < 0 (the
@@ -2476,15 +2634,16 @@ struct data_opts {
     const char *chname, *apn, *iface, *env;
     int profile, sync, llp; // llp: -1 auto from the modem, 0 leave, 1 ethernet, 2 raw IP
     u32 family, hold_s, poll_s;
+    int ims; // -I: the call on a non-persistent IMS profile made for this run
 };
 
 static int cmd_data(const struct data_opts *o)
 {
     struct call c;
     u32 handle = 0, last_poll = 0, backoff = 5, next_try = 0;
-    int started = 0, rc, llp = o->llp;
+    int started = 0, rc, llp = o->llp, ims_profile = -1;
     u8 status = 0;
-    const char *port;
+    const char *port, *word = 0;
     static char stop[168];
     u32 n = 0;
     for (const char *t = o->env; *t && n + 6u < sizeof(stop); t++)
@@ -2512,15 +2671,49 @@ static int cmd_data(const struct data_opts *o)
     rc = get_client(SVC_WDS);
     if (rc)
         goto out;
+    int profile = o->profile;
+    if (o->ims) {
+        // Nothing is changed when a call is up on this port already (it is not this run's), or
+        // when a stored profile has the APN: such a profile is never used or changed. WDS get
+        // profile settings does not say whether a profile is persistent, so each one counts as
+        // stored (a profile a killed run left also counts until the modem's next start).
+        if (pkt_status() == 2) {
+            o_begin("data ims_profile=refused reason=call_up_on_port");
+            o_end();
+            rc = RC_REFUSED;
+            word = "call_already_up";
+            goto out;
+        }
+        int found = find_profile(o->apn, 1);
+        if (found != -1) {
+            o_begin("data ims_profile=refused");
+            if (found >= 0)
+                o_kv_u("stored_profile", (u32)found);
+            else
+                o_kv_s("reason", "profiles_unreadable");
+            o_end();
+            rc = found >= 0 ? RC_REFUSED : RC_QMI;
+            word = found >= 0 ? "apn_in_stored_profile" : "profiles_unreadable";
+            goto out;
+        }
+        ims_mode = 1;
+        ims_profile = ims_profile_create(o->apn, o->family);
+        if (ims_profile < 0) {
+            rc = RC_QMI;
+            word = "ims_profile_failed";
+            goto out;
+        }
+        profile = ims_profile;
+        env_pcscf = 1;
+    }
     if (o->family) {
         struct answer a;
         u8 t[4] = { 0x01, 0x01, 0x00, (u8)o->family };
         if (!ask(SVC_WDS, clients[SVC_WDS], DATA_WDS_SET_IP_FAMILY, t, sizeof(t), &a))
             qmi_result("ip_family", &a);
     }
-    int profile = o->profile;
     if (profile < 0 && o->apn)
-        profile = find_profile(o->apn);
+        profile = find_profile(o->apn, 0);
     if (profile < 0 && !o->apn) {
         o_begin("data profile=none");
         o_end();
@@ -2613,6 +2806,17 @@ static int cmd_data(const struct data_opts *o)
     if (o->iface)
         iface_set(o->iface, 0, 0, &c);
     write_env(o->env, "down", port, o->iface, started ? "started" : "bound", 0);
+    if (rc != RC_DESYNC && ims_profile >= 0) {
+        // The run's IMS profile goes once its call is stopped (a run killed before this leaves
+        // it to the modem's next start, which drops non-persistent profiles).
+        struct answer a;
+        u8 t[5] = { 0x01, 0x02, 0x00, 0x00, (u8)ims_profile };
+        int r = ask(SVC_WDS, clients[SVC_WDS], IMS_WDS_DELETE_PROFILE, t, sizeof(t), &a);
+        o_begin("data ims_profile=deleted");
+        o_kv_u("index", (u32)ims_profile);
+        o_kv_s("result", r ? "no_answer" : qmi_result("ims_profile", &a) ? "failure" : "ok");
+        o_end();
+    }
 out:
     if (rc != RC_DESYNC)
         release_clients();
@@ -2621,7 +2825,7 @@ out:
     o_kv_u("skipped_bytes", bytes_skipped);
     o_end();
     close_port();
-    return result(rc, WORDS[rc < (int)COUNT(WORDS) ? rc : 1]);
+    return result(rc, word ? word : WORDS[rc < (int)COUNT(WORDS) ? rc : 1]);
 }
 
 // mode: sets the mode preference until the next power cycle (lte: LTE only; auto: GSM, UMTS and
@@ -2745,7 +2949,7 @@ static int cmd_watch(const char *chname, u32 n, u32 interval_ms)
 
 static int usage(void)
 {
-    o_begin("usage channels | query [-c DATAn_CNTL | -d DEV] [-t ms] [ITEM...] | data [-c DATAn_CNTL | -d DEV] (-p N | -a APN) [-f 4|6] [-i IFACE] [-o ENV] [-l auto|keep|ip|ethernet] [-s] [-H s] [-P s] | mode [-c DATAn_CNTL | -d DEV] lte|auto | radio [-c DATAn_CNTL | -d DEV] lpm|online | watch [-c DATAn_CNTL | -d DEV] [-n N] [-i ms]");
+    o_begin("usage channels | query [-c DATAn_CNTL | -d DEV] [-t ms] [ITEM...] | data [-c DATAn_CNTL | -d DEV] (-p N | -a APN [-I]) [-f 4|6] [-i IFACE] [-o ENV] [-l auto|keep|ip|ethernet] [-s] [-H s] [-P s] | mode [-c DATAn_CNTL | -d DEV] lte|auto | radio [-c DATAn_CNTL | -d DEV] lpm|online | watch [-c DATAn_CNTL | -d DEV] [-n N] [-i ms]");
     o_end();
     return result(RC_USAGE, "usage");
 }
@@ -2811,12 +3015,16 @@ static int env_allowed(const char *p)
 
 static int parse_data(int argc, char **argv, int i)
 {
-    struct data_opts o = { "DATA5_CNTL", 0, 0, "/data/local/modem/qmi-data.env", -1, 0, -1, 0, 0, 10 };
+    struct data_opts o = { "DATA5_CNTL", 0, 0, "/data/local/modem/qmi-data.env", -1, 0, -1, 0, 0, 10, 0 };
     u32 v;
     for (; i < argc; i++) {
         const char *a = argv[i], *b = i + 1 < argc ? argv[i + 1] : 0;
         if (str_eq(a, "-s")) {
             o.sync = 1;
+            continue;
+        }
+        if (str_eq(a, "-I")) {
+            o.ims = 1;
             continue;
         }
         if (!b)
@@ -2850,6 +3058,8 @@ static int parse_data(int argc, char **argv, int i)
             return usage();
     }
     if (o.profile < 0 && !o.apn)
+        return usage();
+    if (o.ims && (o.profile >= 0 || !o.apn)) // -I makes its own profile for the APN of -a
         return usage();
     return cmd_data(&o);
 }

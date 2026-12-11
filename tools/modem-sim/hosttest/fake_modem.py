@@ -35,6 +35,7 @@ ICCID_LIKE = planted(8, 19)
 PHONE_LIKE = planted(5, 11)
 PLANTED = (IMEI_LIKE, ICCID_LIKE, PHONE_LIKE)
 CELL_ID = 0x0ABCDEF1            # nine decimal digits
+PCSCF6 = bytes([0x20, 0x01, 0x0D, 0xB8]) + bytes(11) + b'\x05'   # documentation prefix (RFC 3849)
 
 # (index = cid, name, xfer): xfer 1 stream, 2 packet.
 CHANNELS = [(0, 'DS', 1), (1, 'DIAG', 2), (3, 'DATA1', 1), (7, 'DATA5_CNTL', 2), (8, 'DATA6_CNTL', 2),
@@ -130,7 +131,12 @@ class Modem(threading.Thread):
         self.clients = {}
         self.held = set()        # (service, client) given out and not released yet
         self.next_client = 5     # the clients BB10 had are 1-4
-        self.call_up = mode not in ('nocall', 'noeffect')   # BB10 left a call up on this port
+        self.call_up = mode not in ('nocall', 'noeffect', 'ims-modify-fail')   # BB10 left a call up on this port
+        self.made = {}           # profiles made by create profile (non-persistent): index -> TLVs set
+        self.next_profile = 3    # the stored ones are 1 and 2
+        self.profile_bodies = [] # (message, TLV body) of create, modify and delete profile
+        self.foreign = []        # modify or delete of a profile not made here (must stay empty)
+        self.call_profile = 0    # the profile the call was started with
         self.qos = False         # WDA data format: QoS header (the phone reports yes on DATA5)
         self.handle = 0
         self.halt = threading.Event()
@@ -350,12 +356,14 @@ class Modem(threading.Thread):
         if msg == 0x004D:
             return result_ok() if body[:4] in (bytes([1, 1, 0, 4]), bytes([1, 1, 0, 6])) else result_fail(0x0011)
         if msg == 0x0020:
-            if body[:4] != bytes([0x31, 1, 0, 1]):
+            if body[:3] != bytes([0x31, 1, 0]) or (body[3] != 1 and body[3] not in self.made):
                 return result_fail(0x0011)
             if self.call_up or self.mode == 'noeffect':
                 return result_fail(0x001A)     # no effect: a call is up (noeffect: the port says not)
-            self.call_up, self.handle = True, 0x11223344
+            self.call_up, self.handle, self.call_profile = True, 0x11223344, body[3]
             return result_ok() + tlv(0x01, struct.pack('<I', self.handle))
+        if msg in (0x0027, 0x0028, 0x0029):
+            return self.profile_write(msg, body)
         if msg == 0x0021:
             if body[:7] != bytes([0x01, 4, 0]) + struct.pack('<I', self.handle):
                 return result_fail(0x0011)
@@ -368,6 +376,8 @@ class Modem(threading.Thread):
                 return result_fail(0x000F)
             if body[:3] != bytes([0x10, 4, 0]):
                 return result_fail(0x0011)
+            if self.call_profile in self.made:
+                return self.ims_runtime(self.made[self.call_profile])
             return (result_ok() + tlv(0x1F, bytes([0, 2])) + tlv(0x10, b'internet') + tlv(0x11, b'\x00') +
                     tlv(0x14, b'internet.example') + tlv(0x15, struct.pack('<I', 0xD2DCA352)) +
                     tlv(0x16, struct.pack('<I', 0xD2DCA353)) + tlv(0x1E, struct.pack('<I', 0x0A7B2D11)) +
@@ -376,17 +386,63 @@ class Modem(threading.Thread):
         if msg == 0x002A:
             if body[:4] != bytes([0x10, 1, 0, 0]):
                 return result_fail(0x0011)
-            names = [(1, b'default'), (2, ('Op ' + PHONE_LIKE).encode())]
+            names = [(1, b'default'), (2, ('Op ' + PHONE_LIKE).encode())] + [(i, b'') for i in sorted(self.made)]
             value = bytes([len(names)]) + b''.join(bytes([0, i, len(n)]) + n for i, n in names)
             return result_ok() + tlv(0x01, value)
         if msg == 0x002B:
             index = body[4]
+            if index in self.made:
+                return result_ok() + tlv(0x14, self.made[index].get(0x14, b''))
             apn = b'internet.example' if index == 1 else ICCID_LIKE.encode()
             return (result_ok() + tlv(0x10, b'default') + tlv(0x11, b'\x03') + tlv(0x14, apn) +
                     tlv(0x1D, b'\x00') + user + password)
         if msg == 0x0049:
             return result_ok() + tlv(0x01, b'\x01')
         return result_fail(0x0047)
+
+    @staticmethod
+    def tlvs(body):
+        found, i = {}, 0
+        while i + 3 <= len(body):
+            t, n = body[i], struct.unpack('<H', body[i + 1:i + 3])[0]
+            found[t] = body[i + 3:i + 3 + n]
+            i += 3 + n
+        return found
+
+    def profile_write(self, msg, body):
+        """WDS create (only 3GPP, persistent = 0), modify and delete profile, as the modem does them."""
+        self.profile_bodies.append((msg, body))
+        t = self.tlvs(body)
+        if msg == 0x0027:
+            if body != bytes([0x01, 1, 0, 0, 0x8F, 1, 0, 0]):
+                return result_fail(0x0011)
+            index, self.next_profile = self.next_profile, self.next_profile + 1
+            self.made[index] = {}
+            return result_ok() + tlv(0x01, bytes([0, index]))
+        profile = t.get(0x01, b'')
+        if len(profile) != 2 or profile[0] != 0 or profile[1] not in self.made:
+            self.foreign.append((msg, body))
+            return result_fail(0x0011)
+        if msg == 0x0029:
+            del self.made[profile[1]]
+            return result_ok()
+        if self.mode == 'ims-modify-fail':
+            return result_fail(0x0019)
+        self.made[profile[1]].update(t)
+        return result_ok()
+
+    def ims_runtime(self, profile):
+        """Runtime settings of a call on a profile made here: P-CSCF lists only when it asked for them by PCO."""
+        out = (result_ok() + tlv(0x1F, bytes([0, self.call_profile])) + tlv(0x14, profile.get(0x14, b'')) +
+               tlv(0x1E, struct.pack('<I', 0x0A7B2D21)) + tlv(0x21, struct.pack('<I', 0xFFFFFFFC)) +
+               tlv(0x15, struct.pack('<I', 0x0A7B2D01)) + tlv(0x29, struct.pack('<I', 1400)) + tlv(0x2B, b'\x04'))
+        if profile.get(0x1F) == b'\x01':
+            names = [b'pcscf1.ims.example', b'bad name\nX=1']
+            out += (tlv(0x22, b'\x01') + tlv(0x23, bytes([2]) + struct.pack('<II', 0x0AC80005, 0x0AC80006)) +
+                    tlv(0x2E, bytes([1]) + PCSCF6) +
+                    tlv(0x24, bytes([len(names)]) + b''.join(struct.pack('<H', len(n)) + n for n in names)) +
+                    tlv(0x2C, b'\x01'))
+        return out
 
     # --- loop -------------------------------------------------------------------------------
     def run(self):

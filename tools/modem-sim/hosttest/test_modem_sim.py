@@ -267,6 +267,101 @@ class QueryTest(unittest.TestCase):
         self.assertIn('QMIQ data sync result=ok', out)
         self.assertIn('MODE=started\n', up)
 
+    def test_data_ims_profile(self):
+        # -I: profiles read, a non-persistent profile made and set up, the call started on it, the
+        # P-CSCF lists in the settings file only, the call stopped and the profile deleted.
+        rc, out, modem, up, final = self.run_data('nocall', '-I', '-a', 'ims', '-f', '4', '-i', 'rmnet1')
+        self.assertEqual(rc, 0, out)
+        sent = [m for svc, _, m in modem.requests if svc == 1]
+        self.assertEqual(sent[:7], [0x22, 0x2A, 0x2B, 0x2B, 0x27, 0x28, 0x4D])
+        self.assertEqual(sent[-2:], [0x21, 0x29])
+        self.assertEqual(modem.profile_bodies[0], (0x27, bytes([0x01, 1, 0, 0, 0x8F, 1, 0, 0])))
+        self.assertEqual(modem.profile_bodies[1], (0x28, bytes([0x01, 2, 0, 0, 3, 0x11, 1, 0, 0, 0x14, 3, 0]) + b'ims' +
+                                                   bytes([0x1F, 1, 0, 1, 0x22, 1, 0, 1])))
+        self.assertEqual(modem.profile_bodies[2], (0x29, bytes([0x01, 2, 0, 0, 3])))
+        self.assertEqual(modem.foreign, [])                     # the stored profiles were never named
+        self.assertEqual(modem.made, {})                         # deleted at the end
+        self.assertEqual(modem.call_profile, 3)
+        self.assertFalse(modem.call_up)
+        for line in ('STATE=up', 'MODE=started', 'PROFILE=3', 'APN=ims', 'PCSCF4=10.200.0.5,10.200.0.6',
+                     'PCSCF6=2001:db8:0:0:0:0:0:5', 'PCSCF_FQDN=pcscf1.ims.example'):
+            self.assertIn(line + '\n', up)
+        self.assertNotIn('bad', up)                              # a name with other characters is left out
+        self.assertNotIn('PCSCF', final)                         # down: no addresses
+        self.lines_in(out, 'QMIQ data ims_profile=created index=3 persistent=no',
+                      'QMIQ data ims_profile=set index=3 pdp=ipv4 pcscf_by_pco=yes imcn=yes',
+                      'QMIQ data use_profile=3', 'QMIQ data start=ok',
+                      'QMIQ data ims_profile=deleted index=3 result=ok')
+        self.assertRegex(out, r'QMIQ runtime profile=3 .*pcscf_by_pco=yes pcscf4=2 pcscf6=1 pcscf_names=2 imcn=yes')
+        for addr in ('10.200', '2001', 'db8', 'pcscf1', 'ims.example'):
+            self.assertNotIn(addr, out)                          # addresses go to the file only
+
+    def test_data_ims_pdp_types(self):
+        for args, pdp, word in ((['-f', '6'], 2, 'ipv6'), ([], 3, 'ipv4v6')):
+            for leftover in ('data.env', 'data.env.stop'):
+                if os.path.exists(os.path.join(self.dir, leftover)):
+                    os.remove(os.path.join(self.dir, leftover))
+            rc, out, modem, up, final = self.run_data('nocall', '-I', '-a', 'ims', *args)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(modem.profile_bodies[1][1][5:9], bytes([0x11, 1, 0, pdp]))
+            self.assertIn('QMIQ data ims_profile=set index=3 pdp=%s ' % word, out)
+            self.assertEqual(modem.made, {})
+
+    def ims_refused(self, mode, apn):
+        image = self.image()
+        env = os.path.join(self.dir, 'refused.env')
+        modem = fake_modem.Modem(image, mode=mode)
+        modem.start()
+        try:
+            rc, out = self.run_tool('data', '-o', env, '-P', '1', '-H', '3', '-I', '-a', apn)
+        finally:
+            modem.stop()
+        self.assertIsNone(modem.error)
+        no_identifiers(self, out)
+        self.assertEqual(modem.profile_bodies, [])                # no profile made or changed
+        self.assertFalse([m for s, _, m in modem.requests if s == 1 and m in (0x20, 0x21, 0x4D)])
+        self.assertFalse(os.path.exists(env))                    # no settings file either
+        return rc, out
+
+    def test_data_ims_refuses_a_stored_apn(self):
+        for apn in ('internet.example', 'INTERNET.Example'):
+            rc, out = self.ims_refused('nocall', apn)
+            self.assertEqual(rc, 8, out)
+            self.assertIn('QMIQ data ims_profile=refused stored_profile=1\n', out)
+            self.assertIn('QMIQ RESULT rc=8 apn_in_stored_profile', out)
+
+    def test_data_ims_refuses_when_a_call_is_up(self):
+        rc, out = self.ims_refused('normal', 'ims')
+        self.assertEqual(rc, 8, out)
+        self.assertIn('QMIQ data ims_profile=refused reason=call_up_on_port', out)
+        self.assertIn('QMIQ RESULT rc=8 call_already_up', out)
+
+    def test_data_ims_modify_failure_deletes_the_profile(self):
+        image = self.image()
+        env = os.path.join(self.dir, 'fail.env')
+        modem = fake_modem.Modem(image, mode='ims-modify-fail')
+        modem.start()
+        try:
+            rc, out = self.run_tool('data', '-o', env, '-P', '1', '-H', '3', '-I', '-a', 'ims')
+        finally:
+            modem.stop()
+        self.assertIsNone(modem.error)
+        self.assertEqual(rc, 10, out)
+        self.assertEqual([m for m, _ in modem.profile_bodies], [0x27, 0x28, 0x29])
+        self.assertEqual(modem.made, {})
+        self.assertNotIn(0x20, [m for s, _, m in modem.requests if s == 1])
+        self.lines_in(out, 'QMIQ data ims_profile=modify_failed index=3 pdp=ipv4v6 pcscf_by_pco=yes imcn=yes',
+                      'QMIQ data ims_profile=deleted result=ok', 'QMIQ RESULT rc=10 ims_profile_failed')
+
+    def test_data_ims_usage(self):
+        for args in (['data', '-I', '-p', '1'], ['data', '-I'], ['data', '-p', '1', '-I'], ['query', '-I']):
+            rc, out = self.run_tool(*args)
+            self.assertEqual(rc, 2, (args, out))
+
+    def lines_in(self, out, *lines):
+        for line in lines:
+            self.assertIn(line + '\n', out)
+
     def test_device_transport(self):
         image = self.image()
         sock = os.path.join(self.dir, 'dev.sock')
@@ -441,6 +536,14 @@ class QueryTest(unittest.TestCase):
                          ['0x0021', '0x0022', '0x0023', '0x0020', '0x002D', '0x0020', '0x0024', '0x0034',
                           '0x004D', '0x004F', '0x002F',
                           '0x0022', '0x002A', '0x002B', '0x002D', '0x0044', '0x0049', '0x0021'])
+        # The profile messages: in their own list, used only while ims_mode is set (data -I), and a
+        # profile is only ever created with persistent = 0.
+        ims = re.search(r'ALLOW_IMS\[\] = \{(.*?)\};', body, re.S).group(1)
+        self.assertEqual(re.findall(r'\{ SVC_WDS, IMS_WDS_(\w+) \}', ims), ['CREATE_PROFILE', 'MODIFY_PROFILE', 'DELETE_PROFILE'])
+        self.assertEqual(re.findall(r'#define IMS_WDS_\w+ (0x\w+)', body), ['0x0027', '0x0028', '0x0029'])
+        self.assertEqual(len(re.findall(r'\bims_mode\b', body)), 3)              # definition, allowed(), cmd_data
+        self.assertEqual(len(re.findall(r'IMS_WDS_CREATE_PROFILE', body)), 3)    # define, list, the one create
+        self.assertIn('0x8F, 0x01, 0x00, 0x00 }; // persistent: no', src)
 
 
 PPS_OBJECTS = {

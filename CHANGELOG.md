@@ -48,6 +48,14 @@ are in UTC.
   and one AUTN. The kernel now refuses every QMI request that repeats a TLV type (patch 0133):
   the value checks of 0130 read only the first copy, so a second copy could have asked for a
   permanent setting.
+- The P-CSCF the way stock BB10 gets it, without writing the modem's settings: with
+  `q20_modem_allow=ims` the test kernel (patch 0134) lets a client create a non-persistent 3GPP
+  profile (the modem drops it at its next start), and modify or delete only a profile the same
+  open file created, with the PDP type, APN, P-CSCF request via PCO and IM CN flag only.
+  `qmi-query data -I` uses it: it refuses when a stored profile already has the APN, creates and
+  sets up such a profile, starts the call with it, writes the P-CSCF addresses the network gives
+  (`PCSCF4`, `PCSCF6`, `PCSCF_FQDN`) to the settings file only, and deletes the profile at the
+  end. `ims-reg` takes those addresses first (`pcscf source=pco`), before the ISIM and DNS.
 - Telephony note (`android/README.md`): on BB10, set the mobile network APN to your carrier's
   LTE APN (Settings > Network Connections > Mobile Network > APN) before starting Android. The
   modem's LTE attach uses it; with an APN the network does not know, the network refuses LTE and

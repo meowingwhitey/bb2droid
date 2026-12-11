@@ -3070,10 +3070,14 @@ MODEM_QMI_ALLOWED = sorted(
 # UIM 0x34 authenticate behind q20_modem_allow=ims, with the SIM application TLV (USIM or a slot-1 application by AID) and
 # the authentication data TLV only, the 3G (0x03) or IMS AKA (0x0B) context and the RAND/AUTN challenge; values checked in
 # q20_mdm_qmi_check. Patch 0133: q20_mdm_qmi_check refuses any request with a TLV type twice, for every service and
-# message, before these lists are looked at; not visible in the tables this item reads.)
+# message, before these lists are looked at; not visible in the tables this item reads. Patch 0134 adds, behind ims too,
+# WDS 0x27 create profile with exactly profile type 3GPP (0x01 = 0) and persistent 0x8F = 0 (a non-persistent profile,
+# dropped at the modem's next start), and WDS 0x28 modify profile (0x01 3GPP index; 0x11 PDP type, 0x14 APN, 0x1F P-CSCF
+# via PCO, 0x22 IM CN flag only) and 0x29 delete profile (0x01 only), both only for an index the same open file obtained
+# from a create answer: q20_mdm_rx_prof, under rx_lock; forgotten at the close.)
 # Never allowed, whatever the review says: voice, SMS, CAT, PBM, LOC, SAR, QoS, AT, CSVT services; DMS set operating mode
-# (includes reset) and PIN operations; NAS scan/register/attach/selection writes; UIM writes, PIN, power; WDS profile writes.
-# UIM 0x34 authenticate is in the optional table only, never in the base list.
+# (includes reset) and PIN operations; NAS scan/register/attach/selection writes; UIM writes, PIN, power; WDS profile writes
+# in the base list. UIM 0x34 authenticate and WDS 0x27, 0x28, 0x29 are in the optional table only, never in the base list.
 MODEM_QMI_FORBIDDEN_SVC = (0x04, 0x05, 0x08, 0x09, 0x0A, 0x0C, 0x10, 0x11, 0x1D)
 MODEM_QMI_FORBIDDEN = [(0x02, m) for m in (0x27, 0x28, 0x29, 0x2A, 0x2E, 0x3A)] + [(0x03, m) for m in (0x21, 0x22, 0x23, 0x2A, 0x33)] \
     + [(0x0B, m) for m in (0x22, 0x23, 0x25, 0x26, 0x27, 0x28, 0x30, 0x31, 0x34)] + [(0x01, m) for m in (0x27, 0x28, 0x29)] \

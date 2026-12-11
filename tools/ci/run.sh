@@ -109,6 +109,7 @@ host-tests)
     step "camera probe host test" sh tools/camera-probe/hosttest/run.sh
     step "modem probe host test" sh tools/modem-probe/hosttest/run.sh
     step "modem SIM tools host test" sh tools/modem-sim/hosttest/run.sh
+    step "IMS probe host test" sh tools/ims-probe/hosttest/run.sh
     step "boot picture host test" python3 artwork/boot-picture/host-draw-test.py
     step "sha256-file host test" sh bb10/boot-chooser/hosttest/sum-test.sh
     step "autostart hook failsafe host test" bb10/autostart-hook/hosttest/run.sh
