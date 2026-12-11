@@ -107,6 +107,15 @@ on init && property:ro.boot.q20.usb=acm && property:ro.vendor.q20.flavour=dev
     wait /dev/ttyGS0 5
     start q20-acm-shell
 
+# A service gets init's environment as it is when the service starts. At "on init" it lacks what
+# init exports later: BOOTCLASSPATH, DEX2OATBOOTCLASSPATH and SYSTEMSERVERCLASSPATH come from
+# "load_exports /data/system/environ/classpath" in init.rc's post-fs-data. Without them app_process
+# and the tools on it (am, pm, cmd, content, settings ...) print nothing. zygote-start comes after
+# post-fs-data, so the shell started again here has init's full environment, as any later service
+# does. A shell opened before this point ends here once; the terminal gets a fresh one.
+on zygote-start && property:ro.boot.q20.usb=acm && property:ro.vendor.q20.flavour=dev
+    restart q20-acm-shell
+
 # The two actions below exist because, in this mode, the screen turned off and the shell froze
 # around the time a key was pressed.
 #
