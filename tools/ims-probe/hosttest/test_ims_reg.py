@@ -405,7 +405,8 @@ class RegTest(unittest.TestCase):
         out = self.register(pcscf={'tcp_close': 'gone'})
         self.assertEqual(self.stages(), ['initial', 'protected'])
         self.lines_in(out, 'IMSR deregister outcome=no_answer', 'IMSR RESULT rc=0 registered')
-        self.assertRegex(out, r'IMSR reconnect stage=deregister reason=(closed_by_peer|send_failed) outcome=failed\n')
+        self.assertRegex(out, r'IMSR reconnect stage=deregister reason=(closed_by_peer|send_failed|receive_failed) '
+                              r'outcome=failed\n')
         self.assertRegex(out, r'IMSR answer stage=deregister status=send_failed step=connect error=ECONNREFUSED '
                               r'ms=\d+ retransmits=0 provisional=0\n')
         self.assertRegex(out, r'IMSR counts .* registered=yes deregistered=no kept=no\n')

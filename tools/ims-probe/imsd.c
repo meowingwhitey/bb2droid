@@ -1954,6 +1954,16 @@ static int daemon_run(void)
 // ---------------------------------------------------------------------------------------------
 // -x: a client of a running imsd
 
+// Whether the n bytes at p hold " cmd=". (memmem is not declared by every C library for the
+// computer's build: glibc 2.31 has it under _GNU_SOURCE only.)
+static int has_cmd(const char *p, size_t n)
+{
+    for (size_t i = 0; i + 5u <= n; i++)
+        if (!memcmp(p + i, " cmd=", 5))
+            return 1;
+    return 0;
+}
+
 static int client_run(void)
 {
     static char buf[4096];
@@ -2005,7 +2015,7 @@ static int client_run(void)
             o_end();
             if (len >= 3u && !memcmp(buf, "ok ", 3))
                 rc = RC_OK;
-            else if (len >= 6u && !memcmp(buf, "error ", 6) && memmem(buf, len, " cmd=", 5))
+            else if (len >= 6u && !memcmp(buf, "error ", 6) && has_cmd(buf, len))
                 rc = RC_REJECTED;
             memmove(buf, nl + 1, n - len - 1u);
             n -= len + 1u;

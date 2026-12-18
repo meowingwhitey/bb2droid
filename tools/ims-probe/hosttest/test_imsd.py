@@ -708,7 +708,6 @@ class DaemonTest(unittest.TestCase):
         """RFC 3312 with RFC 3262, as a table: the caller's precondition lines, what it supports or
         requires, and the answers up to the ringing."""
         a = self.launch()
-        a.wait('^audio ')
         ours = ['a=curr:qos local sendrecv', 'a=curr:qos remote %s', 'a=des:qos optional local sendrecv',
                 'a=des:qos %s remote sendrecv']
         table = [

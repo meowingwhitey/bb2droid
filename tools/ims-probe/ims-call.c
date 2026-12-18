@@ -2429,7 +2429,8 @@ static void timers(u32 now)
         struct ctx *t = &tx[kind];
         if (!t->used)
             continue;
-        if (now - t->start >= TIMER_F && !(kind == K_INVITE && t->provisional)) { // RFC 3261 timers B and F
+        // Signed: a request sent in this turn of the loop started after "now" was read.
+        if ((int)(now - t->start) >= (int)TIMER_F && !(kind == K_INVITE && t->provisional)) { // RFC 3261 timers B and F
             t->used = 0;
             tx_done(kind, 0, 0, 0, 0, 0);
         } else if (!use_tcp && (int)(now - t->next) >= 0 && !(kind == K_INVITE && t->provisional)) {
