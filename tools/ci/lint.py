@@ -11,10 +11,11 @@ Shell scripts (a `.sh` name, or a first line `#!...sh`, `#!...bash`, `#!...ksh`)
     `#!` line needs a `# shellcheck shell=...` directive.
 Python scripts (a `.py` name, or a first line `#!...python...`):
   - they compile with the Python that runs this script;
-  - pyflakes reports nothing (unused imports and names, undefined names).
+  - ruff reports nothing under the pyflakes rules of ruff.toml (unused imports and
+    names, undefined names).
 
 The level is deliberately the one the tree passes today; warnings and style are not gated.
-ShellCheck and pyflakes must be installed (tools/ci/setup.sh); a missing tool is a failure,
+ShellCheck and ruff must be installed (tools/ci/setup.sh); a missing tool is a failure,
 not a skip. --list prints the scripts found and their kind.
 """
 
@@ -86,19 +87,21 @@ def main():
         except (SyntaxError, ValueError) as error:
             result.fail('%s:%s: does not compile: %s'
                         % (path, getattr(error, 'lineno', '?'), getattr(error, 'msg', error)))
-    code, output = run([sys.executable, '-I', '-m', 'pyflakes', '--version'])
-    if code:
-        result.fail('pyflakes is not installed in %s (run tools/ci/setup.sh)' % sys.executable)
+    # ruff is a binary package: setup.sh puts it in the venv beside the Python that
+    # runs this script, and run.sh also puts that folder first in PATH.
+    ruff = shutil.which('ruff') or os.path.join(
+        os.path.dirname(os.path.abspath(sys.executable)), 'ruff')
+    if not os.path.exists(ruff):
+        result.fail('ruff is not installed (run tools/ci/setup.sh)')
     elif python:
-        code, output = run([sys.executable, '-I', '-m', 'pyflakes'] + python)
-        # Findings start with the path; a syntax error is followed by the source line, which
-        # is left out.
+        code, output = run([ruff, 'check', '--no-cache', '--output-format=concise']
+                           + python)
         findings = [line for line in output.splitlines()
                     if line.split(':', 1)[0] in python and ':' in line]
         for line in findings:
             result.fail(line)
         if code and not findings:
-            result.fail('pyflakes ended with status %d' % code)
+            result.fail('ruff ended with status %d: %s' % (code, output.replace('\n', ' | ')))
     result.finish('%d shell scripts, %d Python scripts' % (len(shell), len(python)))
 
 

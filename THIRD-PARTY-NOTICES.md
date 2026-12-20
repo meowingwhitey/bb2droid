@@ -1003,7 +1003,7 @@ where an entry in group D says so.
 | Unicorn | running the loader's and the payload's machine code in host tests | <https://github.com/unicorn-engine/unicorn> | `GPL-2.0` (`COPYING`) |
 | `loksh`, `mksh`, `procps` (Alpine packages) | shells for the boot chooser's host test | <https://pkgs.alpinelinux.org> | per package |
 | Docker | running the build containers | <https://www.docker.com> | Docker's own terms |
-| pyflakes | lint of the Python scripts (`tools/ci/lint.py`) | <https://github.com/PyCQA/pyflakes> | `MIT` |
+| ruff | lint of the Python scripts (`tools/ci/lint.py`, rules in `ruff.toml`) | <https://github.com/astral-sh/ruff> | `MIT` |
 | PyYAML | reading the workflow and the issue forms (`tools/ci/check-yaml.py`) | <https://github.com/yaml/pyyaml> | `MIT` |
 | ShellCheck | lint of the shell scripts (`tools/ci/lint.py`) | <https://www.shellcheck.net> | `GPL-3.0-or-later` |
 | KornShell 93 (`ksh`) | syntax checks and host tests of the scripts that run under the BB10 shell | <https://github.com/ksh93/ksh> | `EPL-2.0`; `EPL-1.0` for the older release macOS ships |

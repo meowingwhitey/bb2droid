@@ -118,7 +118,7 @@ tools/ci/run.sh meta
 tools/ci/run.sh host-tests
 ```
 
-`setup.sh` installs the pinned packages of `tools/ci/requirements.txt` (pyflakes, PyYAML,
+`setup.sh` installs the pinned packages of `tools/ci/requirements.txt` (ruff, PyYAML,
 Pillow, Unicorn) and, on a hosted runner, `ksh`. On your machine it tells you which of `ksh`,
 `shellcheck`, `patch`, `curl`, `unzip`, `bzip2` and a C compiler are missing. Every step of a job runs even when an
 earlier one failed, and the job ends with a list of its steps, their results and times.
@@ -155,7 +155,7 @@ The checks of `meta`, each of which you can also run by itself:
 | `python3 -I tools/ci/check-tree.py` | something under `local/` or in an `out/` folder is tracked, or an XML file is not well-formed |
 | `python3 -I tools/ci/check-links.py` | a relative Markdown link, a heading anchor or a repository path in backticks leads nowhere |
 | `python3 -I tools/ci/check-yaml.py` | a workflow or issue form under `.github/` is not valid, or a workflow breaks the rules at the top of `ci.yml` |
-| `python3 -I tools/ci/lint.py` | a shell script fails `sh -n`/`bash -n` or ShellCheck at severity `error`, or a Python script does not compile or has a pyflakes finding |
+| `python3 -I tools/ci/lint.py` | a shell script fails `sh -n`/`bash -n` or ShellCheck at severity `error`, or a Python script does not compile or has a ruff finding under the pyflakes rules of `ruff.toml` |
 
 `check-yaml.py` and `lint.py` need the Python of `tools/ci/out/venv`; `run.sh` uses it by
 itself. The checks print paths, line numbers and counts, never the text they matched, because

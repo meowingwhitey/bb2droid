@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright The bb2droid Authors
+#
+# The Python lint baseline (issue #57): the pyflakes rules only, so unused
+# imports and names and undefined names fail, and nothing reformats the
+# existing scripts. tools/ci/lint.py runs this in CI.
+
+[lint]
+select = ["F"]
