@@ -1007,6 +1007,13 @@ are in UTC.
 
 ### Fixed
 
+- Kernel patches 0158 and 0159: two mistakes in the switch from one process to the next, both older
+  than this project. The number of the next process was set while the page tables of the last one were
+  still in use, and a process could get another number while a thread on the other core went on with
+  the old one. Either can make a process find a page that is not its own. **On a phone neither could
+  be made to happen (2026-12-25), so nobody is known to have been hurt by them; both patches run on
+  one phone with Android 11 since, not yet with 12L.** The code now does what later Linux versions do.
+  `kernel/msm8960/asid-switch-test.py` runs it under an emulator.
 - Encrypted `/data`: vold's password check holds where it could fail for a moment
   (`android/patches/system_vold-q20-fde-password-check-holds.patch`, the first patch of this
   project for `system/vold`). **Seen on one phone: the fault, three times (2026-12-19 and

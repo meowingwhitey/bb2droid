@@ -96,6 +96,7 @@ These need more:
 | `python3 kernel/msm8960/check-image.py [--android [--test]] [out name]` | static safety check of a built kernel | a kernel build |
 | `python3 kernel/msm8960/check-android-config.py [--test] [out name]` | a built kernel configuration against what Android and the Classic's hardware need, and that the test aids are off (`--test` lists them instead) | a kernel build |
 | `python3 kernel/msm8960/smp-entry-test.py [out dir]` | the second core's entry code | a build of either Android configuration (default `out/q20_android_defconfig`), Python with `unicorn` |
+| `python3 kernel/msm8960/asid-switch-test.py [out dir]` | the switch from one process to the next: page tables, address space numbers and what the TLB keeps | the same |
 
 The builds of the loader and the payload run static checks of their own and fail when one does
 not pass. Do not weaken or remove a check to make a build pass; if a check is wrong, change it

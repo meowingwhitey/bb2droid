@@ -170,6 +170,8 @@ kernel-build)
         python3 kernel/msm8960/check-android-config.py q20_android_defconfig-no-gpu-firmware
     step "second-core entry under the emulator" \
         python3 kernel/msm8960/smp-entry-test.py kernel/msm8960/out/q20_android_defconfig-no-gpu-firmware
+    step "switch between processes under the emulator" \
+        python3 kernel/msm8960/asid-switch-test.py kernel/msm8960/out/q20_android_defconfig-no-gpu-firmware
     step "Bluetooth tool host test" sh tools/bluetooth-hci/host-test.sh
     step "zImage hashes (for information)" zimage_hashes
     skipped "q20_android_defconfig with the microcode, q20_android_test_defconfig, their checks" "need the GPU microcode"

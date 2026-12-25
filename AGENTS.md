@@ -171,6 +171,7 @@ With a kernel build:
 python3 kernel/msm8960/check-image.py [--android [--test]] [out name]
 python3 kernel/msm8960/check-android-config.py [--test] [out name]
 python3 kernel/msm8960/smp-entry-test.py [out dir]
+python3 kernel/msm8960/asid-switch-test.py [out dir]
 ```
 
 ## Definition of done

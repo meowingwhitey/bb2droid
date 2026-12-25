@@ -761,6 +761,37 @@ The state came up once in 17 recorded kernel logs and nothing here makes it at w
 "does not get idle" line appears, its register values say what to try next (a soft reset through
 `RBBM_SOFT_RESET`, the reset of the GPU's bus port).
 
+### From one process to the next (both Android configurations, patches 0158 and 0159)
+
+Two mistakes in `arch/arm/mm/context.c` and `proc-v7-2level.S` that this source tree had before the
+project began. Every process has a number of 8 bits, its ASID, and the TLB keeps translations by
+that number.
+
+- **0158.** A switch set the number of the next process while `TTBR0` still had the tables of the
+  last one. The processor looks up pages on its own account at any time, and what it read in that
+  moment stayed as a page of the next process. The tree had one half of each of two methods. Now
+  `TTBR0` goes to the tables of `TTBR1` first, which have no user pages.
+- **0159.** After 255 processes the numbers are used again. A process that a core is still running
+  keeps its number, but only once: at the second time it could get another one while a thread on the
+  other core went on with the old number and no longer heard what its process unmapped. Now it keeps
+  the number until that core has switched. Each core also empties its branch predictor when it
+  empties its TLB.
+
+The code follows Linux: "ARM: Use TTBR1 instead of reserved context ID" (`3c5f7e7b4a03`), "ARM:
+7661/1: mm: perform explicit branch predictor maintenance when required" (`89c7e4b8bbb3`) and "ARM:
+8465/1: mm: keep reserved ASIDs in sync with mm after multiple rollovers" (`40ee068ec09b`), all by
+Will Deacon, and "ARM: 7767/1: let the ASID allocator handle suspended animation" (`ae120d9edfe9`) by
+Marc Zyngier.
+
+`asid-switch-test.py` runs this code of a built kernel and finds both in a kernel of the series up to
+0157. On a phone neither could be made to happen (2026-12-25, with the same two patches in the fork
+giannoccarol/bb2droid and Android 11; not run with 12L yet). With the old order, also with the moment
+between the two writes made longer, processes with different pages at the same addresses gave each
+other the core 5.7 million times, and none found a page of another one. And a thread saw all 456
+changes that its process made to a page it was reading, with 50 to 600 new processes before each
+change; in 164 of them it had its core to itself. They are corrected because they are wrong, not
+because a fault was traced to them.
+
 ### Notification LED (both Android configurations; seen on a phone with `q20_led=on`)
 
 The red, green and blue LED above the screen hang off the RGB outputs of the PM8922, each fed by
@@ -1141,6 +1172,7 @@ None of these needs the phone.
 | `python3 check-image.py [--android [--test [--hardened]]] [out name]` | static safety check of a built kernel before it goes on a phone: forbidden symbols and addresses are unreferenced, the breadcrumb and RAM-console addresses stay inside their window, the breadcrumb machine code writes nowhere else (emulated), and every sensitive call reachable from the board code is on a reviewed list. No option for `q20_defconfig`, `--android` for `q20_android_defconfig`, `--android --test` for `q20_android_test_defconfig` |
 | `python3 tz-proto-test.py` | the data formats of the TrustZone watchdog pet driver agree with the payload and the loader (`bb10/payload`, `bb10/loader`); needs a host C compiler |
 | `python3 smp-entry-test.py [out dir]` | the second core's entry code of a built Android-configuration kernel (default `out/q20_android_defconfig`), run under the Unicorn emulator (needs the `unicorn` Python package) |
+| `python3 asid-switch-test.py [-v] [out dir]` | the switch from one process to the next in a built kernel (default `out/q20_android_defconfig`), run under the Unicorn emulator beside a model of the TLB and the branch predictor, in which the processor looks up every page it may after each register write: no process finds a page of another one, or one that is gone, also after its number has been used again. A kernel without patches 0158 and 0159 fails it (needs the `unicorn` Python package) |
 | `tools/ci/kernel-series.sh` (from the repository root) | the series applies to the base commit and gives the tree recorded in `series.tree`; needs git and, the first time, the network |
 | `initramfs/test/sim-init.py` | the `/init` of the test initramfs, run with the real busybox inside the build image against fake sysfs files; the command is at the top of the file |
 

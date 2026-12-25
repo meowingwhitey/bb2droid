@@ -16,7 +16,8 @@ this page gives the order and the essentials.
 
 - macOS and Docker Desktop.
 - Python 3. The boot chooser app's build needs the `Pillow` package; the payload and loader host
-  tests and the kernel's `smp-entry-test.py` need the `unicorn` package (tested with 2.1.4).
+  tests and the kernel's `smp-entry-test.py` and `asid-switch-test.py` need the `unicorn` package
+  (tested with 2.1.4).
 - A C compiler on the host (Xcode command-line tools) for the host tests.
 - Disk space. The BB10-side programs and the kernel need a few gigabytes of Docker storage. The
   Android build needs about 200 GB of Docker volumes (about 90 GB of sources, the rest build
@@ -428,6 +429,7 @@ python3 kernel/msm8960/check-image.py --android --test q20_android_test_defconfi
 python3 kernel/msm8960/check-android-config.py q20_android_defconfig
 python3 kernel/msm8960/check-android-config.py --test q20_android_test_defconfig
 <python> kernel/msm8960/smp-entry-test.py                # default out/q20_android_defconfig
+<python> kernel/msm8960/asid-switch-test.py              # default out/q20_android_defconfig
 
 # Android: flavour definition, flavour.py, ramdisk tool, firmware import, Bluetooth address
 # script, install-device-tree.sh, hardware test app manifest (no container, no sources)

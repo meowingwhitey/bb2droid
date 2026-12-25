@@ -1,0 +1,185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenzo Giannoccaro <93546162+giannoccarol@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 14:17:59 +0100
+Subject: [PATCH] ARM: mm: a process keeps its ASID for as long as a CPU runs
+ it
+
+After 255 processes the ASIDs are handed out again. A process that a CPU is
+still running then keeps its number, because new_context() finds it among the
+reserved ones. The number of the process moved to the new generation, but its
+reserved copy did not. After the next rollover the process was not found any
+more and got another number, while that CPU, if it had not switched in the
+meantime, went on with the old one. From then on it missed every TLB
+invalidation of the process and could read or write pages that another thread
+had already given back.
+
+Do what Linux does since 4.4: the reserved copies move along with the
+process, a rollover clears the active ones, and a reserved one stays until
+its CPU has switched.
+
+What the branch predictor has learned belongs to the old numbers as well, so
+it is flushed together with the TLB. That operation stays on the CPU it is
+on, so every CPU does both at its first switch after a rollover, also where
+the hardware tells the other CPUs about the TLB.
+---
+ arch/arm/mm/context.c | 113 ++++++++++++++++++++++++++++++------------
+ 1 file changed, 81 insertions(+), 32 deletions(-)
+
+diff --git a/arch/arm/mm/context.c b/arch/arm/mm/context.c
+index 0c32a26e..403b5411 100644
+--- a/arch/arm/mm/context.c
++++ b/arch/arm/mm/context.c
+@@ -127,58 +127,105 @@ static int __init contextidr_notifier_init(void)
+ }
+ arch_initcall(contextidr_notifier_init);
+ 
+-static void flush_context(unsigned int cpu)
++static void flush_context(void)
+ {
+ 	int i;
++	u64 asid;
+ 
+ 	/* Update the list of reserved ASIDs. */
+-	per_cpu(active_asids, cpu) = 0;
+-	for_each_possible_cpu(i)
+-		per_cpu(reserved_asids, i) = per_cpu(active_asids, i);
++	for_each_possible_cpu(i) {
++		asid = per_cpu(active_asids, i);
++		per_cpu(active_asids, i) = 0;
++		/*
++		 * A CPU that has not switched since the last rollover: its
++		 * reserved ASID is the only trace of the process it still runs.
++		 */
++		if (asid == 0)
++			asid = per_cpu(reserved_asids, i);
++		per_cpu(reserved_asids, i) = asid;
++	}
+ 
+-	/* Queue a TLB invalidate and flush the I-cache if necessary. */
+-	if (!tlb_ops_need_broadcast())
+-		cpumask_set_cpu(cpu, &tlb_flush_pending);
+-	else
+-		cpumask_setall(&tlb_flush_pending);
++	/*
++	 * Queue a TLB invalidate and flush the I-cache if necessary.  On every
++	 * CPU: the TLB operation reaches them all where the hardware broadcasts
++	 * it, but the one for the branch predictor stays on the CPU it is on.
++	 */
++	cpumask_setall(&tlb_flush_pending);
+ 
+ 	if (icache_is_vivt_asid_tagged())
+ 		__flush_icache_all();
+ }
+ 
+-static int is_reserved_asid(u64 asid, u64 mask)
++/*
++ * After a rollover the numbers go to other processes, and with them what the
++ * branch predictor has learned of each.  local_flush_tlb_all() comes next and
++ * ends with the barriers.
++ */
++static void flush_branch_predictor(void)
++{
++	asm volatile("mcr	p15, 0, %0, c7, c5, 6	@ flush BTAC/BTB" : : "r" (0));
++}
++
++static bool is_reserved_asid(u64 asid)
+ {
+ 	int cpu;
++
+ 	for_each_possible_cpu(cpu)
+-		if ((per_cpu(reserved_asids, cpu) & mask) == (asid & mask))
+-			return 1;
+-	return 0;
++		if (((per_cpu(reserved_asids, cpu) ^ asid) & ~ASID_MASK) == 0)
++			return true;
++	return false;
+ }
+ 
+-static void new_context(struct mm_struct *mm, unsigned int cpu)
++/*
++ * Is a CPU still running with this ASID from before a rollover?  Then the
++ * process keeps the number, and every copy of it moves to the new generation
++ * with the process: a copy left behind would not be found after the next
++ * rollover, and the process would get another number while that CPU, which has
++ * not switched yet, still uses this one and misses its TLB invalidations.
++ */
++static bool check_update_reserved_asid(u64 asid, u64 newasid)
++{
++	int cpu;
++	bool hit = false;
++
++	for_each_possible_cpu(cpu)
++		if (per_cpu(reserved_asids, cpu) == asid) {
++			hit = true;
++			per_cpu(reserved_asids, cpu) = newasid;
++		}
++	return hit;
++}
++
++static void new_context(struct mm_struct *mm)
+ {
+ 	u64 asid = mm->context.id;
+ 
+-	if (asid != 0 && is_reserved_asid(asid, ULLONG_MAX)) {
++	if (asid != 0) {
++		u64 newasid = (cpu_last_asid & ASID_MASK) | (asid & ~ASID_MASK);
++
+ 		/*
+ 		 * Our current ASID was active during a rollover, we can
+ 		 * continue to use it and this was just a false alarm.
+ 		 */
+-		asid = (cpu_last_asid & ASID_MASK) | (asid & ~ASID_MASK);
+-	} else {
+-		/*
+-		 * Allocate a free ASID. If we can't find one, take a
+-		 * note of the currently active ASIDs and mark the TLBs
+-		 * as requiring flushes.
+-		 */
+-		do {
+-			asid = ++cpu_last_asid;
+-			if ((asid & ~ASID_MASK) == 0)
+-				flush_context(cpu);
+-		} while (is_reserved_asid(asid, ~ASID_MASK));
+-		cpumask_clear(mm_cpumask(mm));
++		if (check_update_reserved_asid(asid, newasid)) {
++			mm->context.id = newasid;
++			return;
++		}
+ 	}
+ 
++	/*
++	 * Allocate a free ASID. If we can't find one, take a note of the
++	 * currently active ASIDs and mark the TLBs as requiring flushes.
++	 * Number 0 is not for a process.
++	 */
++	do {
++		asid = ++cpu_last_asid;
++		if ((asid & ~ASID_MASK) == 0) {
++			flush_context();
++			asid = ++cpu_last_asid;
++		}
++	} while (is_reserved_asid(asid));
++	cpumask_clear(mm_cpumask(mm));
+ 	mm->context.id = asid;
+ }
+ 
+@@ -195,13 +242,15 @@ void check_and_switch_context(struct mm_struct *mm, struct task_struct *tsk)
+ 	raw_spin_lock_irqsave(&cpu_asid_lock, flags);
+ 	/* Check that our ASID belongs to the current generation. */
+ 	if ((mm->context.id ^ cpu_last_asid) >> ASID_BITS)
+-		new_context(mm, cpu);
++		new_context(mm);
++
++	if (cpumask_test_and_clear_cpu(cpu, &tlb_flush_pending)) {
++		flush_branch_predictor();
++		local_flush_tlb_all();
++	}
+ 
+ 	*this_cpu_ptr(&active_asids) = mm->context.id;
+ 	cpumask_set_cpu(cpu, mm_cpumask(mm));
+-
+-	if (cpumask_test_and_clear_cpu(cpu, &tlb_flush_pending))
+-		local_flush_tlb_all();
+ 	raw_spin_unlock_irqrestore(&cpu_asid_lock, flags);
+ 
+ 	cpu_switch_mm(mm->pgd, mm);

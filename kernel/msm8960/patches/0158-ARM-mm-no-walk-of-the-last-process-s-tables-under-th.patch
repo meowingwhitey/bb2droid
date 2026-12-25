@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenzo Giannoccaro <93546162+giannoccarol@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 14:04:40 +0100
+Subject: [PATCH] ARM: mm: no walk of the last process's tables under the next
+ one's ASID
+
+check_and_switch_context() set ASID 0 while TTBR0 still pointed to the page
+tables of the previous process, and cpu_v7_switch_mm() then wrote the new
+ASID before the new TTBR0. At any moment the processor may look up a page on
+its own account. What it reads from the old tables after the first write
+stays in the TLB, or in the walk cache, under a number whose entries nothing
+removes when that process ends; what it reads between the last two writes
+stays there as a translation of the next process.
+
+Linux 3.4 went over the reserved ASID for the whole change, later versions
+go over the tables of TTBR1, which have no user pages. This tree had one
+half of each: proc-v7-2level.S from after that change and context.c from
+before it. Take the other half: TTBR0 gets the value of TTBR1 first, and only
+then the ASID changes.
+---
+ arch/arm/mm/context.c        | 40 +++++++++++++++++++++++++-----------
+ arch/arm/mm/proc-v7-2level.S |  2 +-
+ 2 files changed, 29 insertions(+), 13 deletions(-)
+
+diff --git a/arch/arm/mm/context.c b/arch/arm/mm/context.c
+index 82d08edc..0c32a26e 100644
+--- a/arch/arm/mm/context.c
++++ b/arch/arm/mm/context.c
+@@ -49,19 +49,36 @@ static cpumask_t tlb_flush_pending;
+ DEFINE_PER_CPU(struct mm_struct *, current_mm);
+ #endif
+ 
++/*
++ * Until TTBR0 holds the tables of the next process, the page table walker must
++ * not find the previous one's: what it reads under the next process's ASID, on
++ * its own account, stays in the TLB as a translation of the next process.
++ * TTBR1 points to swapper_pg_dir, which has global entries only.
++ */
+ #ifdef CONFIG_ARM_LPAE
+-#define cpu_set_asid(asid) {						\
+-	unsigned long ttbl, ttbh;					\
+-	asm volatile(							\
+-	"	mrrc	p15, 0, %0, %1, c2		@ read TTBR0\n"	\
+-	"	mov	%1, %2, lsl #(48 - 32)		@ set ASID\n"	\
+-	"	mcrr	p15, 0, %0, %1, c2		@ set TTBR0\n"	\
+-	: "=&r" (ttbl), "=&r" (ttbh)					\
+-	: "r" (asid & ~ASID_MASK));					\
++static void cpu_set_reserved_ttbr0(void)
++{
++	unsigned long ttbl = __pa(swapper_pg_dir);
++	unsigned long ttbh = 0;
++
++	/* The ASID is set to 0 with it. */
++	asm volatile(
++	"	mcrr	p15, 0, %0, %1, c2		@ set TTBR0\n"
++	:
++	: "r" (ttbl), "r" (ttbh));
++	isb();
+ }
+ #else
+-#define cpu_set_asid(asid) \
+-	asm("	mcr	p15, 0, %0, c13, c0, 1\n" : : "r" (asid))
++static void cpu_set_reserved_ttbr0(void)
++{
++	u32 ttb;
++
++	asm volatile(
++	"	mrc	p15, 0, %0, c2, c0, 1		@ read TTBR1\n"
++	"	mcr	p15, 0, %0, c2, c0, 0		@ set TTBR0\n"
++	: "=r" (ttb));
++	isb();
++}
+ #endif
+ 
+ static void write_contextidr(u32 contextidr)
+@@ -173,8 +190,7 @@ void check_and_switch_context(struct mm_struct *mm, struct task_struct *tsk)
+ 	if (unlikely(mm->context.kvm_seq != init_mm.context.kvm_seq))
+ 		__check_kvm_seq(mm);
+ 
+-	cpu_set_asid(0);
+-	isb();
++	cpu_set_reserved_ttbr0();
+ 
+ 	raw_spin_lock_irqsave(&cpu_asid_lock, flags);
+ 	/* Check that our ASID belongs to the current generation. */
+diff --git a/arch/arm/mm/proc-v7-2level.S b/arch/arm/mm/proc-v7-2level.S
+index 4969a5eb..734bda37 100644
+--- a/arch/arm/mm/proc-v7-2level.S
++++ b/arch/arm/mm/proc-v7-2level.S
+@@ -55,7 +55,7 @@ ENTRY(cpu_v7_switch_mm)
+ 	and     r1, r1, #0xff
+ 	orr     r1, r1, r2                      @ insert the PID into r1
+ #endif
+-	mcr	p15, 0, r1, c13, c0, 1		@ set reserved context ID
++	mcr	p15, 0, r1, c13, c0, 1		@ set context ID
+ 	isb
+ 	mcr	p15, 0, r0, c2, c0, 0		@ set TTB 0
+ 	isb
