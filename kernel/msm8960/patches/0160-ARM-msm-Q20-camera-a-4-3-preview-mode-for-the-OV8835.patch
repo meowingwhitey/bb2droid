@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenzo Giannoccaro <93546162+giannoccarol@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 11:14:06 +0100
+Subject: [PATCH] ARM: msm: Q20: camera: a 4:3 preview mode for the OV8835
+
+BB10 has three modes for the rear camera: 1640x926 binned for the preview,
+3280x1852 for a 16:9 photo and 3280x2464 for a 4:3 one. The last one sees
+the whole sensor, a third more than the preview does, so an app cannot show
+what the photo will take.
+
+A fourth mode does: 1640x1232, binned, 30 frames per second. Its table is
+that of 1640x926 with the rows of 3280x2464, the frame length for 30.0 fps
+and the values that follow from it. It comes last in the list, so the
+indices of the others and the test node's choice stay as they are. The
+S5K3H7 keeps BB10's three: no phone with one was at hand to try a fourth.
+---
+ arch/arm/mach-msm/board-q20-camera-capture.c | 46 +++++++++++++++++++-
+ 1 file changed, 44 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm/mach-msm/board-q20-camera-capture.c b/arch/arm/mach-msm/board-q20-camera-capture.c
+index 6f181fc2..1d6aa3b4 100644
+--- a/arch/arm/mach-msm/board-q20-camera-capture.c
++++ b/arch/arm/mach-msm/board-q20-camera-capture.c
+@@ -28,7 +28,8 @@
+  *
+  * Sensor writes (I2C, through q20_cap_i2c_write() alone, which checks each
+  * one): the registers and values of BB10's tables of the fitted sensor
+- * (init, mode, stream on/off, test pattern; the tables below), and at
++ * (init, mode, stream on/off, test pattern; the tables below), of the
++ * OV8835 also one mode made of two of BB10's (q20_cap_ov8835_mode3), and at
+  * runtime only the registers BB10 writes at runtime
+  * (exposure, gain; DRV201 position), with values clamped to BB10's ranges
+  * (q20_cap_rt[]).  Anything else is refused and counted.
+@@ -673,6 +674,46 @@ static const struct q20_cap_reg q20_cap_ov8835_mode0[] = {
+ 	Q20_CAP_W8(0x10, 0x4004, 0x08),
+ };
+ 
++/*
++ * OV8835, not one of BB10's modes: 1640x1232, binned, 30.0 fps.  It is
++ * SetSensorMode2 with the rows of SetSensorMode1: rows 0..2479 in pairs, of
++ * which the window offset (0x3813 = 4) leaves out four, so the picture
++ * begins at row 8, where that of the 3280x2464 mode does.  A preview in this
++ * mode shows what a photo in that one takes.
++ */
++static const struct q20_cap_reg q20_cap_ov8835_mode3[] = {
++	Q20_CAP_W8(0x10, 0x3501, 0x7a),
++	Q20_CAP_W8(0x10, 0x3502, 0x40),
++	Q20_CAP_W8(0x10, 0x3507, 0x06),
++	Q20_CAP_W8(0x10, 0x3708, 0xe6),
++	Q20_CAP_W8(0x10, 0x3709, 0x03),
++	Q20_CAP_W8(0x10, 0x3800, 0x00),
++	Q20_CAP_W8(0x10, 0x3801, 0x00),
++	Q20_CAP_W8(0x10, 0x3802, 0x00),
++	Q20_CAP_W8(0x10, 0x3803, 0x00),
++	Q20_CAP_W8(0x10, 0x3804, 0x0c),
++	Q20_CAP_W8(0x10, 0x3805, 0xdf),
++	Q20_CAP_W8(0x10, 0x3806, 0x09),
++	Q20_CAP_W8(0x10, 0x3807, 0xaf),
++	Q20_CAP_W8(0x10, 0x3808, 0x06),
++	Q20_CAP_W8(0x10, 0x3809, 0x68),
++	Q20_CAP_W8(0x10, 0x380a, 0x04),
++	Q20_CAP_W8(0x10, 0x380b, 0xd0),
++	Q20_CAP_W8(0x10, 0x380c, 0x0e),
++	Q20_CAP_W8(0x10, 0x380d, 0x18),
++	Q20_CAP_W8(0x10, 0x380e, 0x07),
++	Q20_CAP_W8(0x10, 0x380f, 0xcb),
++	Q20_CAP_W8(0x10, 0x3814, 0x31),
++	Q20_CAP_W8(0x10, 0x3815, 0x31),
++	Q20_CAP_W8(0x10, 0x3820, 0x11),
++	Q20_CAP_W8(0x10, 0x3821, 0x0f),
++	Q20_CAP_W8(0x10, 0x3a04, 0x07),
++	Q20_CAP_W8(0x10, 0x3a05, 0x90),
++	Q20_CAP_W8(0x10, 0x3a06, 0x00),
++	Q20_CAP_W8(0x10, 0x4004, 0x02),
++	Q20_CAP_W8(0x10, 0x5043, 0x49),
++};
++
+ /* OV8835 OutputStart: 1 ms, stream on */
+ static const struct q20_cap_reg q20_cap_ov8835_on[] = {
+ 	Q20_CAP_WAIT(1000),
+@@ -823,7 +864,7 @@ struct q20_cap_sensor {
+ 	u32 csid_core;		/* CSID CORE_CTRL_0 as BB10 writes it */
+ 	u32 phy_pwr;		/* CSIPHY GLBL_PWR_CFG as BB10 writes it */
+ 	struct q20_cap_tab init, on, off, bars, nobars;
+-	const struct q20_cap_mode *modes;	/* the rear variants list the same sizes in the same order */
++	const struct q20_cap_mode *modes;	/* the rear variants begin with the same sizes in the same order */
+ 	int nmodes;
+ 	bool vcm;
+ 	const struct q20_cap_limits *lim;
+@@ -857,6 +898,7 @@ static const struct q20_cap_mode q20_cap_ov8835_modes[] = {
+ 	{ "1640x926 binned", 1640,  926, 0x0e18, 0x03e4, 0x03bd, Q20_CAP_TAB(q20_cap_ov8835_mode2) },
+ 	{ "3280x2464 full",  3280, 2464, 0x0e28, 0x09c4, 0x0950, Q20_CAP_TAB(q20_cap_ov8835_mode1) },
+ 	{ "3280x1852 crop",  3280, 1852, 0x0e28, 0x07c2, 0x0773, Q20_CAP_TAB(q20_cap_ov8835_mode0) },
++	{ "1640x1232 binned", 1640, 1232, 0x0e18, 0x07cb, 0x07a4, Q20_CAP_TAB(q20_cap_ov8835_mode3) },
+ };
+ 
+ static const struct q20_cap_mode q20_cap_a2030_modes[] = {

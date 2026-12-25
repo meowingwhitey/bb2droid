@@ -22,6 +22,7 @@ cc_library_shared {
         "isp.c",
         "jpeg.c",
         "metadata.c",
+        "preview.c",
         "streams.c",
         "torch.c",
         "torch_node.c",

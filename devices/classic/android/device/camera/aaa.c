@@ -13,8 +13,18 @@
 #define AE_TOLERANCE 0.17
 /* Share of the ratio applied per step (log space), when the error is small. */
 #define AE_DAMPING 0.75
-/* Longest exposure before the gain is raised: 1/30 s, against camera shake. */
+/* Longest exposure before the gain is raised: 1/30 s, against camera shake and for a smooth preview. */
 #define AE_FAST_EXPOSURE_NS 33333333LL
+/* The one of a sensor that gives two frames per 1/30 s: longer ones would leave less than 30 frames, so the
+ * exposure goes from here straight to 1/30 s, once there is light enough for that at 1x. */
+#define AE_HALF_EXPOSURE_NS 16666667LL
+/* Next step in the dark, then what the frame-rate range allows. */
+#define AE_SLOW_EXPOSURE_NS 50000000LL
+/* Gains above which each of the two goes longer: the preview would rather be smooth, a still clean. */
+#define AE_FAST_GAIN_PREVIEW 8.0
+#define AE_SLOW_GAIN_PREVIEW 16.0
+#define AE_FAST_GAIN_STILL 4.0
+#define AE_SLOW_GAIN_STILL 12.0
 /* Precapture gives up after this many frames and reports what it has. */
 #define AE_PRECAPTURE_MAX 30
 /* Frames a precapture with the flash runs at least: one to light the LED, the exposure latency, two to settle. */
@@ -25,17 +35,51 @@ static double clampd(double v, double lo, double hi)
     return v < lo ? lo : v > hi ? hi : v;
 }
 
-static int64_t flicker_period_ns(int antibanding)
+/* Lamps flicker at twice the mains frequency. */
+static int64_t flicker_period_ns(int antibanding, int mains_hz)
 {
+    if (antibanding == Q20_ANTIBANDING_AUTO)
+        antibanding = mains_hz == 60 ? Q20_ANTIBANDING_60HZ : Q20_ANTIBANDING_50HZ;
     switch (antibanding) {
     case Q20_ANTIBANDING_50HZ:
         return 10000000LL;
     case Q20_ANTIBANDING_60HZ:
-    case Q20_ANTIBANDING_AUTO: /* no flicker detection: the 60 Hz period (8.33 ms) */
         return 8333333LL;
     default:
         return 0;
     }
+}
+
+int q20_mains_hz(const char *tz)
+{
+    /* 60 Hz: the Americas but for these places, and the places of the second list. Not in it: Pacific/Midway, where
+     * nobody lives. It is the first zone of Android's list, and a phone that was never told its zone can have it. */
+    static const char *const americas_50[] = {
+        "Argentina/", "Asuncion", "Barbados", "Buenos_Aires", "Catamarca", "Cayenne", "Cordoba", "Coyhaique",
+        "Curacao", "Danmarkshavn", "Dominica", "Godthab", "Grenada", "Guadeloupe", "Jamaica", "Jujuy", "Kralendijk",
+        "La_Paz", "Martinique", "Mendoza", "Miquelon", "Montevideo", "Nuuk", "Punta_Arenas", "Rosario", "Santiago",
+        "Scoresbysund", "St_Lucia", "St_Vincent",
+    };
+    static const char *const others_60[] = {
+        "Asia/Manila", "Asia/Riyadh", "Asia/Seoul", "Asia/Taipei", "Canada/", "Pacific/Chuuk", "Pacific/Guam",
+        "Pacific/Honolulu", "Pacific/Johnston", "Pacific/Kosrae", "Pacific/Kwajalein", "Pacific/Majuro",
+        "Pacific/Pago_Pago", "Pacific/Palau", "Pacific/Pohnpei", "Pacific/Saipan", "Pacific/Truk", "Pacific/Wake",
+        "Pacific/Yap", "US/",
+    };
+    unsigned i;
+
+    if (tz == NULL)
+        return 50;
+    if (strncmp(tz, "America/", 8) == 0) {
+        for (i = 0; i < sizeof(americas_50) / sizeof(americas_50[0]); i++)
+            if (strncmp(tz + 8, americas_50[i], strlen(americas_50[i])) == 0)
+                return 50;
+        return 60;
+    }
+    for (i = 0; i < sizeof(others_60) / sizeof(others_60[0]); i++)
+        if (strncmp(tz, others_60[i], strlen(others_60[i])) == 0)
+            return 60;
+    return 50;
 }
 
 /* Longest frame time the request's frame-rate range allows, within what the sensor can do. */
@@ -71,46 +115,61 @@ static void split_gain(double gain, const struct q20_exposure_limits *lim, struc
     e->dgain = (float)dgain;
 }
 
+int64_t q20_ae_frame_ns(const struct q20_exposure_limits *lim, int64_t exp_ns)
+{
+    int64_t margin = lim->frame_ns - lim->exp_max_ns;
+    int64_t frame = exp_ns + (margin > 0 ? margin : 0);
+
+    return frame > lim->frame_ns ? frame : lim->frame_ns;
+}
+
+/* The longest whole number of flicker periods in an exposure time (the time itself below one period). */
+static double whole_periods(double exp, int64_t period, const struct q20_exposure_limits *lim)
+{
+    double whole;
+
+    if (period <= 0 || exp < (double)period)
+        return exp;
+    whole = floor(exp / (double)period) * (double)period;
+    return whole >= (double)lim->exp_min_ns ? whole : exp;
+}
+
 /* Total exposure (ns x gain) into exposure time and gains. */
 static void split(double total, const struct q20_ctl *ctl, const struct q20_exposure_limits *lim,
                   struct q20_exposure *e)
 {
     int64_t frame_cap = frame_cap_ns(ctl, lim);
-    int64_t exp_cap = exposure_cap_ns(lim, frame_cap);
-    int64_t fast = exp_cap < AE_FAST_EXPOSURE_NS ? exp_cap : AE_FAST_EXPOSURE_NS;
-    int64_t period = flicker_period_ns(ctl ? ctl->antibanding : Q20_ANTIBANDING_AUTO);
-    double exp, gain;
+    double cap = (double)exposure_cap_ns(lim, frame_cap);
+    double fast = cap < (double)AE_FAST_EXPOSURE_NS ? cap : (double)AE_FAST_EXPOSURE_NS;
+    double slow = cap < (double)AE_SLOW_EXPOSURE_NS ? cap : (double)AE_SLOW_EXPOSURE_NS;
+    double half = fast < (double)AE_HALF_EXPOSURE_NS ? fast : (double)AE_HALF_EXPOSURE_NS;
+    int64_t period = flicker_period_ns(ctl ? ctl->antibanding : Q20_ANTIBANDING_AUTO, lim->mains_hz);
+    int still = ctl != NULL && ctl->intent == Q20_INTENT_STILL_CAPTURE;
+    double fast_gain = still ? AE_FAST_GAIN_STILL : AE_FAST_GAIN_PREVIEW;
+    double slow_gain = still ? AE_SLOW_GAIN_STILL : AE_SLOW_GAIN_PREVIEW;
+    double exp;
 
-    if (fast < lim->exp_min_ns)
-        fast = lim->exp_min_ns;
-    if (total <= (double)fast) {
-        exp = total;
-        gain = 1.0;
+    /* What fits in the mode's own frame needs no longer one. */
+    if ((double)lim->exp_max_ns > half)
+        half = (double)lim->exp_max_ns < fast ? (double)lim->exp_max_ns : fast;
+    fast = whole_periods(fast, period, lim);
+    half = whole_periods(half, period, lim);
+    if (total < fast) {
+        exp = total < half ? whole_periods(total, period, lim) : half;
+    } else if (total <= fast * fast_gain || slow <= fast) {
+        exp = fast;
     } else {
-        exp = (double)fast;
-        gain = total / exp;
-        if (gain > 2.0 && exp_cap > fast) {
-            /* Dark: longer exposure (lower frame rate within the range) before more gain. */
-            exp = clampd(total / 2.0, (double)fast, (double)exp_cap);
-            gain = total / exp;
-        }
+        /* Dark: a longer exposure (fewer frames per second, within the range) before more gain. */
+        exp = clampd(total / fast_gain, fast, slow);
+        if (total > slow * slow_gain && cap > slow)
+            exp = clampd(total / slow_gain, slow, cap);
+        exp = whole_periods(exp, period, lim);
     }
-    if (exp < (double)lim->exp_min_ns) {
+    if (exp < (double)lim->exp_min_ns)
         exp = (double)lim->exp_min_ns;
-        gain = 1.0;
-    }
-    if (period > 0 && exp >= (double)period) {
-        double whole = floor(exp / (double)period) * (double)period;
-        if (whole >= (double)lim->exp_min_ns) {
-            gain = total / whole;
-            exp = whole;
-        }
-    }
     e->exp_ns = (int64_t)exp;
-    split_gain(gain, lim, e);
-    e->frame_ns = lim->frame_ns;
-    if (e->exp_ns > lim->exp_max_ns)
-        e->frame_ns = e->exp_ns + (lim->frame_ns - lim->exp_max_ns);
+    split_gain(total / exp, lim, e);
+    e->frame_ns = q20_ae_frame_ns(lim, e->exp_ns);
     if (e->frame_ns > frame_cap)
         e->frame_ns = frame_cap;
 }
@@ -157,9 +216,7 @@ void q20_ae_manual(const struct q20_ctl *ctl, const struct q20_exposure_limits *
         exp = cap;
     out->exp_ns = exp;
     split_gain(ctl->iso > 0 ? ctl->iso / 100.0 : 1.0, lim, out);
-    out->frame_ns = lim->frame_ns;
-    if (exp > lim->exp_max_ns)
-        out->frame_ns = exp + (lim->frame_ns - lim->exp_max_ns);
+    out->frame_ns = q20_ae_frame_ns(lim, exp);
 }
 
 void q20_ae_frame(struct q20_ae *ae, const struct q20_ctl *ctl, const struct q20_exposure_limits *lim,
@@ -211,14 +268,12 @@ void q20_ae_frame(struct q20_ae *ae, const struct q20_ctl *ctl, const struct q20
 
     {
         struct q20_exposure lo, hi;
-        int64_t frame_cap = frame_cap_ns(ctl, lim);
         lo.exp_ns = lim->exp_min_ns;
         lo.again = lim->again_min > 0.0f ? lim->again_min : 1.0f;
         lo.dgain = 1.0f;
-        hi.exp_ns = exposure_cap_ns(lim, frame_cap);
-        hi.again = lim->again_max;
-        hi.dgain = lim->dgain_max > 1.0f ? lim->dgain_max : 1.0f;
         min_total = total_of(&lo);
+        /* What split() can reach: the longest exposure of whole flicker periods, not the longest one. */
+        split(1e15, ctl, lim, &hi);
         max_total = total_of(&hi);
     }
     total = total_of(got);
@@ -328,109 +383,264 @@ void q20_awb_frame(struct q20_awb *awb, const struct q20_ctl *ctl, const struct 
 
 /* ------------------------------------------------------------------ AF */
 
-#define AF_COARSE 9
-#define AF_FINE 5
-#define AF_MAX_FRAMES 60
-/* The best contrast must beat the worst by this factor, else the scene has nothing to focus on. */
-#define AF_MIN_GAIN 1.12
+/* Distance of two places of a search. The sharpness of fine detail falls to half within 24 codes on either side of its
+ * peak (measured on the phone), so three places always stand on the peak. */
+#define AF_STEP 24
+/* On each side the walk ends where the measure is below this share of the best: soon when the focus searches by itself,
+ * which should not be seen much; a search that was asked for looks past small peaks (something behind the subject). */
+#define AF_PAST_PASSIVE 0.85
+#define AF_PAST_ACTIVE 0.5
+/* The walk changes sides where the place reached is worse than the last one of the other side by these factors: after
+ * the first step, which shows where it goes up, and later, when a change costs more time. */
+#define AF_TURN_FIRST 0.98
+#define AF_TURN 0.8
+/* The best place must beat the worst by this factor, else there is nothing to focus on. */
+#define AF_MIN_GAIN 1.15
+/* A search ends after this many frames with what it has. */
+#define AF_MAX_FRAMES 150
+/* The watch: frames that make the picture of a scene; factors in contrast and light that make it another scene, and
+ * for how many frames in a row; how little two frames differ when nothing moves, and for how many frames that has to
+ * last; the longest wait for it. A film would rather keep its focus. */
+#define AF_KNOWN 4
+#define AF_OTHER 1.8
+#define AF_OTHER_VIDEO 2.5
+#define AF_OTHER_LIGHT 1.4
+#define AF_OTHER_LIGHT_VIDEO 1.8
+#define AF_UNLIKE 4
+#define AF_CALM_CONTRAST 1.25
+#define AF_CALM_LIGHT 1.1
+#define AF_CALM 3
+#define AF_CALM_VIDEO 8
+#define AF_WAIT 60
+/* A search is repeated, this often at most, when the picture stays below this share of the best it had measured (the
+ * hand moved). */
+#define AF_KEPT 0.6
+#define AF_TRIES 2
 
-void q20_af_init(struct q20_af *af, int fixed, int min, int max, int hyperfocal)
+void q20_af_init(struct q20_af *af, int fixed, int min, int max, int far, int rest)
 {
     memset(af, 0, sizeof(*af));
     af->fixed = fixed || max <= min;
     af->min = min;
     af->max = max > min ? max : min;
-    af->hyperfocal = hyperfocal < af->min ? af->min : hyperfocal > af->max ? af->max : hyperfocal;
-    af->pos = af->hyperfocal;
+    af->far = far < af->min ? af->min : far > af->max ? af->max : far;
+    af->rest = rest < af->min ? af->min : rest > af->max ? af->max : rest;
+    af->pos = af->rest;
     af->state = Q20_AF_STATE_INACTIVE;
     af->mode = -1;
-    af->settle = 2;
-    af->moved = 100;
+    af->settled = 1;
 }
 
 static void move_to(struct q20_af *af, int pos)
 {
-    pos = pos < af->min ? af->min : pos > af->max ? af->max : pos;
-    if (pos != af->pos) {
-        af->pos = pos;
-        af->moved = 0;
-    }
+    af->pos = pos < af->min ? af->min : pos > af->max ? af->max : pos;
 }
 
-static void sweep_start(struct q20_af *af)
+/* The factor between two measures. */
+static double apart(double a, double b)
 {
-    int k;
+    a = a > 1e-9 ? a : 1e-9;
+    b = b > 1e-9 ? b : 1e-9;
+    return a > b ? a / b : b / a;
+}
 
-    af->sweeping = 1;
-    af->n = AF_COARSE;
-    for (k = 0; k < AF_COARSE; k++)
-        af->positions[k] = af->min + (int)((long)(af->max - af->min) * k / (AF_COARSE - 1));
-    af->i = 0;
-    af->best = -1.0;
-    af->worst = 1e30;
-    af->best_pos = af->hyperfocal;
+/* From where the lens is, first to the side with more room. */
+static void search_from_here(struct q20_af *af)
+{
+    af->up = af->pos < (af->far + af->max) / 2;
+    af->n = 0;
+}
+
+static void search_start(struct q20_af *af, int active)
+{
+    af->search = 1;
+    af->active = active;
     af->frames = 0;
-    move_to(af, af->positions[0]);
-    af->moved = 0;
+    af->known = 0;
+    search_from_here(af);
 }
 
-/* One frame of a sweep. Returns 0 while running, 1 when focused, -1 when nothing was found. */
-static int sweep_frame(struct q20_af *af, double contrast)
+/* The place after the last one on a side; -1: the lens goes no further. */
+static int next_place(const struct q20_af *af, int up)
 {
-    int k;
+    int from = af->at[up ? af->high : af->low], pos = from + (up ? AF_STEP : -AF_STEP);
 
-    af->frames++;
-    if (af->frames > AF_MAX_FRAMES) {
-        af->sweeping = 0;
-        return af->best > 0.0 && af->best > af->worst * AF_MIN_GAIN ? (move_to(af, af->best_pos), 1)
-                                                                     : (move_to(af, af->hyperfocal), -1);
-    }
-    if (af->moved < af->settle)
-        return 0;
-    af->values[af->i] = contrast;
-    if (contrast > af->best) {
-        af->best = contrast;
-        af->best_pos = af->positions[af->i];
-    }
-    if (contrast < af->worst)
-        af->worst = contrast;
-    af->i++;
-    if (af->i < af->n) {
-        move_to(af, af->positions[af->i]);
-        af->moved = 0;
-        return 0;
-    }
-    if (af->sweeping == 1) {
-        int step = (af->max - af->min) / (AF_COARSE - 1);
-        int centre = af->best_pos;
-        af->sweeping = 2;
-        af->n = AF_FINE;
-        for (k = 0; k < AF_FINE; k++)
-            af->positions[k] = centre + (k - AF_FINE / 2) * step / 3;
-        for (k = 0; k < AF_FINE; k++)
-            af->positions[k] = af->positions[k] < af->min ? af->min : af->positions[k] > af->max ? af->max
-                                                                                                 : af->positions[k];
-        af->i = 0;
-        move_to(af, af->positions[0]);
-        af->moved = 0;
-        return 0;
-    }
-    af->sweeping = 0;
-    if (af->best > 0.0 && af->best > af->worst * AF_MIN_GAIN) {
-        move_to(af, af->best_pos);
-        return 1;
-    }
-    move_to(af, af->hyperfocal);
-    return -1;
+    if (pos > af->max)
+        pos = af->max - from >= AF_STEP / 2 ? af->max : -1;
+    else if (pos < af->min)
+        pos = from - af->min >= AF_STEP / 2 ? af->min : -1;
+    return pos;
 }
 
-void q20_af_frame(struct q20_af *af, const struct q20_ctl *ctl, const struct q20_stats *st, float min_focus)
+/* Whether there is nothing left to look for on a side. */
+static int side_done(const struct q20_af *af, int up)
+{
+    return af->value[up ? af->high : af->low] <
+               af->value[af->best] * (af->active ? AF_PAST_ACTIVE : AF_PAST_PASSIVE) || next_place(af, up) < 0;
+}
+
+/* Whether one of the places measured stands out. */
+static int found(const struct q20_af *af)
+{
+    double least;
+    int i;
+
+    if (af->n == 0)
+        return 0;
+    least = af->value[0];
+    for (i = 1; i < af->n; i++)
+        if (af->value[i] < least)
+            least = af->value[i];
+    return af->value[af->best] > 0.0 && af->value[af->best] >= least * AF_MIN_GAIN;
+}
+
+/* The top of the parabola through the logarithms of the best value and of its two neighbours. */
+static int peak(const struct q20_af *af)
+{
+    int at = af->at[af->best], lo = -1, hi = -1, i;
+    double x0, x2, s0, s2, bend, top;
+
+    for (i = 0; i < af->n; i++) {
+        if (af->at[i] < at && (lo < 0 || af->at[i] > af->at[lo]))
+            lo = i;
+        if (af->at[i] > at && (hi < 0 || af->at[i] < af->at[hi]))
+            hi = i;
+    }
+    if (lo < 0 || hi < 0 || af->value[lo] <= 0.0 || af->value[hi] <= 0.0)
+        return at;
+    x0 = af->at[lo] - at;
+    x2 = af->at[hi] - at;
+    s0 = log(af->value[lo] / af->value[af->best]) / x0;
+    s2 = log(af->value[hi] / af->value[af->best]) / x2;
+    bend = (s0 - s2) / (x0 - x2);
+    if (bend >= 0.0)
+        return at;
+    top = -(s0 - bend * x0) / (2.0 * bend);
+    return at + (int)lrint(clampd(top, x0 / 2.0, x2 / 2.0));
+}
+
+/* The end of a search: 1 with the lens sent to the sharpest place, -1 when there is none (the hyperfocal distance).
+ * Below the code the lens starts to move at, the places are all the same: the last of them is no peak. */
+static int search_end(struct q20_af *af)
+{
+    int ok = found(af) && af->at[af->best] > af->min;
+
+    af->search = 0;
+    move_to(af, ok ? peak(af) : af->rest);
+    return ok ? 1 : -1;
+}
+
+/* One frame of a search. 0 while it runs, then as search_end(). */
+static int search_frame(struct q20_af *af, const struct q20_af_view *v)
+{
+    int k, done, other;
+
+    if (++af->frames > AF_MAX_FRAMES)
+        return search_end(af);
+    if (!v->settled)
+        return 0;
+    if (af->n > 0 && apart(v->light, af->light) > AF_OTHER_LIGHT)
+        search_from_here(af); /* this is not the scene it began with */
+    k = af->n++;
+    if (k == 0) {
+        af->light = v->light;
+        af->low = af->high = af->best = 0;
+    } else if (af->up) {
+        af->high = k;
+    } else {
+        af->low = k;
+    }
+    af->at[k] = af->pos;
+    af->value[k] = v->contrast;
+    if (v->contrast > af->value[af->best])
+        af->best = k;
+    done = side_done(af, af->up);
+    other = side_done(af, !af->up);
+    if ((done && other) || af->n == Q20_AF_MAX_STEPS)
+        return search_end(af);
+    if (done || (!other && v->contrast < af->value[af->up ? af->low : af->high] * (k == 1 ? AF_TURN_FIRST : AF_TURN)))
+        af->up = !af->up;
+    move_to(af, next_place(af, af->up));
+    return 0;
+}
+
+/* The scene is not known (any more): a search is due as soon as the picture is calm. */
+static void scene_lost(struct q20_af *af)
+{
+    af->stale = 1;
+    af->waited = 0;
+    af->calm = 0;
+    af->unlike = 0;
+    af->alike = 0;
+}
+
+/* A frame of a continuous mode while no search runs. Returns 1 when one should start. */
+static int watch(struct q20_af *af, const struct q20_af_view *v)
+{
+    int video = af->mode == Q20_AF_CONTINUOUS_VIDEO, calm, unlike;
+
+    if (!v->settled)
+        return 0;
+    calm = apart(v->contrast, af->last_contrast) < AF_CALM_CONTRAST && apart(v->light, af->last_light) < AF_CALM_LIGHT;
+    af->last_contrast = v->contrast;
+    af->last_light = v->light;
+    af->calm = calm ? af->calm + 1 : 0;
+    if (v->lit != af->lit) {
+        /* The LED makes another picture of the same scene. Where nothing could be seen before, it is worth a look. */
+        af->lit = v->lit;
+        af->known = 0;
+        if (af->focused <= 0)
+            scene_lost(af);
+    }
+    if (!af->stale && af->known < AF_KNOWN) {
+        af->contrast = (af->contrast * af->known + v->contrast) / (af->known + 1);
+        af->light = (af->light * af->known + v->light) / (af->known + 1);
+        af->known++;
+        if (af->known == AF_KNOWN && af->focused > 0 && af->contrast < af->value[af->best] * AF_KEPT &&
+            af->tries < AF_TRIES) {
+            af->tries++;
+            af->known = 0;
+            scene_lost(af);
+        }
+        return 0;
+    }
+    if (af->known == AF_KNOWN) {
+        unlike = apart(v->contrast, af->contrast) > (video ? AF_OTHER_VIDEO : AF_OTHER) ||
+                 apart(v->light, af->light) > (video ? AF_OTHER_LIGHT_VIDEO : AF_OTHER_LIGHT);
+        af->unlike = unlike ? af->unlike + 1 : 0;
+        af->alike = unlike ? 0 : af->alike + 1;
+        if (!af->stale && af->unlike >= AF_UNLIKE) {
+            int calm_for = af->calm;
+            scene_lost(af);
+            af->calm = calm_for;
+            af->tries = 0;
+        } else if (af->stale && af->alike >= AF_UNLIKE) {
+            af->stale = 0; /* it was only somebody passing by */
+        }
+    }
+    if (!af->stale)
+        return 0;
+    return ++af->waited > AF_WAIT || (v->steady && af->calm >= (video ? AF_CALM_VIDEO : AF_CALM));
+}
+
+int q20_af_hurry(struct q20_af *af)
+{
+    int locked = af->state == Q20_AF_STATE_FOCUSED_LOCKED || af->state == Q20_AF_STATE_NOT_FOCUSED_LOCKED;
+
+    if (!af->fixed && !af->search && af->stale && !locked &&
+        (af->mode == Q20_AF_CONTINUOUS_PICTURE || af->mode == Q20_AF_CONTINUOUS_VIDEO)) {
+        search_start(af, 0);
+        af->state = Q20_AF_STATE_PASSIVE_SCAN;
+    }
+    return af->search;
+}
+
+void q20_af_frame(struct q20_af *af, const struct q20_ctl *ctl, const struct q20_af_view *v, float min_focus)
 {
     int mode = ctl->mode == Q20_MODE_OFF ? Q20_AF_OFF : ctl->af_mode;
     int done;
 
-    if (af->moved < 1000)
-        af->moved++;
+    af->settled = v->settled;
     if (af->fixed) {
         af->mode = mode;
         af->state = Q20_AF_STATE_INACTIVE;
@@ -438,79 +648,97 @@ void q20_af_frame(struct q20_af *af, const struct q20_ctl *ctl, const struct q20
     }
     if (mode != af->mode) {
         af->mode = mode;
-        af->sweeping = 0;
+        af->search = 0;
+        af->lock = 0;
         af->state = Q20_AF_STATE_INACTIVE;
+        af->focused = 0;
+        af->known = 0;
+        af->tries = 0;
+        scene_lost(af);
     }
     switch (mode) {
     case Q20_AF_OFF:
     case Q20_AF_EDOF: {
         double d = min_focus > 0.0f ? clampd(ctl->focus_diopters / min_focus, 0.0, 1.0) : 0.0;
-        move_to(af, af->min + (int)lrint(d * (af->max - af->min)));
+        move_to(af, af->far + (int)lrint(d * (af->max - af->far)));
         af->state = Q20_AF_STATE_INACTIVE;
         return;
     }
     case Q20_AF_AUTO:
     case Q20_AF_MACRO:
         if (ctl->af_trigger == Q20_TRIGGER_CANCEL) {
-            af->sweeping = 0;
+            af->search = 0;
             af->state = Q20_AF_STATE_INACTIVE;
         } else if (ctl->af_trigger == Q20_TRIGGER_START) {
-            sweep_start(af);
+            search_start(af, 1);
             af->state = Q20_AF_STATE_ACTIVE_SCAN;
-            return;
         }
-        if (af->sweeping) {
-            done = sweep_frame(af, st->contrast);
-            if (done)
-                af->state = done > 0 ? Q20_AF_STATE_FOCUSED_LOCKED : Q20_AF_STATE_NOT_FOCUSED_LOCKED;
-        }
-        return;
+        break;
     case Q20_AF_CONTINUOUS_VIDEO:
-        if (ctl->af_trigger == Q20_TRIGGER_START) {
-            af->state = Q20_AF_STATE_FOCUSED_LOCKED;
-            return;
-        }
-        if (ctl->af_trigger == Q20_TRIGGER_CANCEL || (af->state != Q20_AF_STATE_FOCUSED_LOCKED &&
-                                                       af->state != Q20_AF_STATE_NOT_FOCUSED_LOCKED)) {
-            move_to(af, af->hyperfocal);
-            af->state = Q20_AF_STATE_PASSIVE_FOCUSED;
-        }
-        return;
     case Q20_AF_CONTINUOUS_PICTURE:
     default:
         if (ctl->af_trigger == Q20_TRIGGER_CANCEL) {
-            af->sweeping = 0;
-            move_to(af, af->hyperfocal);
-            af->state = Q20_AF_STATE_PASSIVE_FOCUSED;
+            if (af->search) {
+                af->search = 0;
+                af->known = 0;
+                scene_lost(af);
+            }
+            af->lock = 0;
+            af->state = Q20_AF_STATE_INACTIVE;
             return;
         }
+        if (af->state == Q20_AF_STATE_FOCUSED_LOCKED || af->state == Q20_AF_STATE_NOT_FOCUSED_LOCKED)
+            return;
         if (ctl->af_trigger == Q20_TRIGGER_START) {
-            sweep_start(af);
+            if (mode == Q20_AF_CONTINUOUS_VIDEO && (af->search || af->stale)) {
+                /* Locks at once, wherever the search is. */
+                if (af->search && af->n > 0)
+                    move_to(af, af->at[af->best]);
+                af->search = 0;
+                af->known = 0;
+                scene_lost(af);
+                af->state = Q20_AF_STATE_NOT_FOCUSED_LOCKED;
+                return;
+            }
+            q20_af_hurry(af);
+            if (!af->search) {
+                af->state = af->focused > 0 ? Q20_AF_STATE_FOCUSED_LOCKED : Q20_AF_STATE_NOT_FOCUSED_LOCKED;
+                return;
+            }
+            af->lock = 1;
+        } else if (!af->search) {
+            if (watch(af, v))
+                search_start(af, 0);
+            else if (!af->stale && af->focused)
+                af->state = af->focused > 0 ? Q20_AF_STATE_PASSIVE_FOCUSED : Q20_AF_STATE_PASSIVE_UNFOCUSED;
+        }
+        if (af->search)
             af->state = Q20_AF_STATE_PASSIVE_SCAN;
-            return;
-        }
-        if (af->sweeping) {
-            done = sweep_frame(af, st->contrast);
-            if (done)
-                af->state = done > 0 ? Q20_AF_STATE_FOCUSED_LOCKED : Q20_AF_STATE_NOT_FOCUSED_LOCKED;
-            return;
-        }
-        if (af->state != Q20_AF_STATE_FOCUSED_LOCKED && af->state != Q20_AF_STATE_NOT_FOCUSED_LOCKED) {
-            move_to(af, af->hyperfocal);
-            af->state = Q20_AF_STATE_PASSIVE_FOCUSED;
-        }
-        return;
+        break;
     }
+    if (!af->search)
+        return;
+    done = search_frame(af, v);
+    if (!done)
+        return;
+    af->focused = done;
+    af->known = 0;
+    af->stale = 0;
+    if (af->active || af->lock)
+        af->state = done > 0 ? Q20_AF_STATE_FOCUSED_LOCKED : Q20_AF_STATE_NOT_FOCUSED_LOCKED;
+    else
+        af->state = done > 0 ? Q20_AF_STATE_PASSIVE_FOCUSED : Q20_AF_STATE_PASSIVE_UNFOCUSED;
+    af->lock = 0;
 }
 
 int q20_af_lens_state(const struct q20_af *af)
 {
-    return !af->fixed && af->moved < af->settle ? Q20_LENS_MOVING : Q20_LENS_STATIONARY;
+    return !af->fixed && (af->search || !af->settled) ? Q20_LENS_MOVING : Q20_LENS_STATIONARY;
 }
 
 float q20_af_diopters(const struct q20_af *af, float min_focus)
 {
-    if (af->fixed || af->max <= af->min)
+    if (af->fixed || af->max <= af->far || af->pos <= af->far)
         return 0.0f;
-    return (float)(min_focus * (double)(af->pos - af->min) / (af->max - af->min));
+    return (float)(min_focus * (double)(af->pos - af->far) / (af->max - af->far));
 }

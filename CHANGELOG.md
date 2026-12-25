@@ -13,6 +13,19 @@ are in UTC.
 
 ### Added
 
+- Rear camera (`camera.q20`, `dev` images with the test kernel): it focuses by itself and follows
+  the scene, and takes pictures with all 8 megapixels of the sensor, square and upright (3:4)
+  ones too, each showing what its preview showed. The preview of both cameras has a drawing path
+  of its own with NEON: 30 frames per second at the rear instead of 17. In the dark the exposure
+  goes beyond the length of a frame (kernel patch 0159). **Seen on one phone, a Classic with the
+  OV8835 under Android 11 with the Snap app (2026-12-24 and 2026-12-25); not run with 12L, with
+  the Camera2 app or with the S5K3H7.** The lens' place of rest and the distances reported go by
+  the lens of that phone.
+- Kernel, rear camera (test configuration): exposures longer than the mode's frame, up to 250 ms
+  (patch 0159, the control `V4L2_CID_EXPOSURE_AUTO_PRIORITY`), and for the OV8835 a 4:3 preview
+  mode that shows the whole sensor, 1640x1232 at 30 frames per second (patch 0160). **Seen on one
+  phone with the OV8835 under Android 11 (2026-12-24 and 2026-12-25); not run with 12L or with
+  the S5K3H7.**
 - `androidboot.q20.logkmsg=1` (`dev` images) also copies what decides whether an encrypted
   `/data` opens into the kernel log: the logcat tags of vold (`vold`, `Cryptfs`), keystore2, the
   software KeyMint, and the errors of `StorageManagerService` and of the password prompt
@@ -1007,6 +1020,14 @@ are in UTC.
 
 ### Fixed
 
+- Kernel, memory (patch 0158, every configuration): marking a pageblock for compaction also
+  changed the type of the block after it, so an allocation from the contiguous area that covered
+  two blocks or more failed at once, or lost 4 MB of the free counter. **Seen on one phone (a
+  Classic with the OV8835 under Android 11, 2026-12-24): before it the second full-size picture
+  got no buffers and 128 MB were missing after 24 starts of the camera; with it nothing was
+  missing after more than 100. Not run with 12L or with the S5K3H7.** It is the likely cause of
+  the full-size rear stills that are refused (#43) and of the lost free memory behind #79. Two
+  corrections Linux got in 3.7 and 3.13.
 - Encrypted `/data`: vold's password check holds where it could fail for a moment
   (`android/patches/system_vold-q20-fde-password-check-holds.patch`, the first patch of this
   project for `system/vold`). **Seen on one phone: the fault, three times (2026-12-19 and

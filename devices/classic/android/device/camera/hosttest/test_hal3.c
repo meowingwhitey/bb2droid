@@ -296,28 +296,28 @@ static struct q20_cam g_cam;
 static int make_cam(int rear)
 {
     struct q20_cam *cam = &g_cam;
-    int p, s;
 
     memset(cam, 0, sizeof(*cam));
     if (q20_v4l2_find(&fake_sys, rear ? Q20_CARD_REAR : Q20_CARD_FRONT, &cam->cfg.node) < 0)
         return -1;
-    q20_engine_pick_modes(&cam->cfg.node, &p, &s);
+    q20_engine_pick_modes(&cam->cfg.node, &cam->cfg.quick, &cam->cfg.whole);
     cam->id = rear ? 0 : 1;
     cam->facing = rear ? CAMERA_FACING_BACK : CAMERA_FACING_FRONT;
     cam->orientation = rear ? Q20_REAR_ORIENTATION : Q20_FRONT_ORIENTATION;
     cam->capture = 1;
     cam->has_flash = rear;
     cam->cfg.sys = &fake_sys;
-    cam->cfg.preview_mode = p;
-    cam->cfg.still_mode = s;
-    cam->cfg.active_w = cam->cfg.node.modes[s].width;
-    cam->cfg.active_h = cam->cfg.node.modes[s].height;
+    cam->cfg.active_w = cam->cfg.whole.w;
+    cam->cfg.active_h = cam->cfg.whole.h;
     cam->cfg.black = rear ? 64 : 42;
     cam->cfg.white = 1023;
     cam->cfg.has_flash = rear;
     cam->cfg.fixed_focus = !cam->cfg.node.focus.present;
-    cam->cfg.min_focus_diopters = cam->cfg.fixed_focus ? 0.0f : 10.0f;
-    cam->cfg.hyperfocal = cam->cfg.node.focus.def;
+    cam->cfg.min_focus_diopters = cam->cfg.fixed_focus ? 0.0f : 16.0f;
+    cam->cfg.focus_min = 220;
+    cam->cfg.focus_max = cam->cfg.node.focus.max;
+    cam->cfg.focus_far = 316;
+    cam->cfg.hyperfocal = 325;
     cam->cfg.fnumber = 2.2f;
     cam->cfg.focal_mm = 3.5f;
     cam->cfg.make = "BlackBerry";
@@ -326,9 +326,9 @@ static int make_cam(int rear)
     cam->cfg.dgain_max = 2.0f;
     cam->cfg.saturation = 1.25f;
     cam->physical_w = 3.674f;
-    cam->physical_h = 2.074f;
+    cam->physical_h = 3.674f * cam->cfg.active_h / cam->cfg.active_w;
     cam->hyperfocal_diopters = 0.5f;
-    if (q20_streams_build(&cam->cfg.node, p, s, &cam->streams) < 0)
+    if (q20_streams_build(&cam->cfg.node, &cam->cfg.quick, &cam->cfg.whole, &cam->streams) < 0)
         return -1;
     cam->chars = q20_meta_characteristics(cam);
     return cam->chars ? 0 : -1;
@@ -599,13 +599,15 @@ static int submit(camera3_device_t *dev, uint32_t frame, const camera_metadata_t
 
     memset(b, 0, sizeof(b));
     b[n].stream = &g_preview;
-    b[n].buffer = new_buf(HAL_PIXEL_FORMAT_RGBA_8888, 960, 720);
+    b[n].buffer = new_buf(HAL_PIXEL_FORMAT_RGBA_8888, g_preview.width, g_preview.height);
     b[n].acquire_fence = fence;
     b[n++].release_fence = -1;
-    b[n].stream = &g_yuv;
-    b[n].buffer = new_buf(HAL_PIXEL_FORMAT_YCbCr_420_888, 320, 240);
-    b[n].acquire_fence = -1;
-    b[n++].release_fence = -1;
+    if (g_yuv.width != 0) {
+        b[n].stream = &g_yuv;
+        b[n].buffer = new_buf(HAL_PIXEL_FORMAT_YCbCr_420_888, g_yuv.width, g_yuv.height);
+        b[n].acquire_fence = -1;
+        b[n++].release_fence = -1;
+    }
     if (with_jpeg) {
         b[n].stream = &g_jpeg;
         b[n].buffer = new_buf(HAL_PIXEL_FORMAT_BLOB, g_cam.streams.jpeg_max_bytes, 1);
@@ -673,6 +675,110 @@ static void case_device_flow(void)
     close(p[1]);
     dev->common.close(&dev->common);
     CHECK(g_closed == 1, "the module heard of the close");
+}
+
+/*
+ * The camera API of old apps (the camera service's Camera2Client) opens the preview alone and adds the JPEG stream
+ * when a photo is taken: the preview comes back as the wrapper of a 3.3 device keeps it, with the format this HAL
+ * gave it and not the one it was asked for.
+ */
+static void case_device_add_jpeg(void)
+{
+    camera3_device_t *dev;
+    const camera_metadata_t *preview, *still;
+    camera3_stream_t *list[2] = {&g_preview, &g_jpeg};
+    camera3_stream_configuration_t c;
+    camera3_stream_t other;
+
+    fake_reset(1, 1, NULL, NULL);
+    if (make_cam(1) < 0)
+        return;
+    dev = open_dev();
+    if (dev == NULL)
+        return;
+    preview = dev->ops->construct_default_request_settings(dev, CAMERA3_TEMPLATE_PREVIEW);
+    still = dev->ops->construct_default_request_settings(dev, CAMERA3_TEMPLATE_STILL_CAPTURE);
+    CHECK(configure(dev, 0) == 0, "configure preview + YUV");
+    CHECK(submit(dev, 0, preview, 0, -1) == 0, "request 0");
+    wait_results(1, 10);
+    CHECK(g_preview.format == HAL_PIXEL_FORMAT_RGBA_8888, "format 0x%x", g_preview.format);
+    /* Without the YUV stream, with a JPEG one; then once more, as every later photo does. */
+    memset(&c, 0, sizeof(c));
+    c.num_streams = 2;
+    c.streams = list;
+    c.operation_mode = CAMERA3_STREAM_CONFIGURATION_NORMAL_MODE;
+    CHECK(dev->ops->configure_streams(dev, &c) == 0, "the preview stream, kept, and a JPEG stream");
+    CHECK(dev->ops->configure_streams(dev, &c) == 0, "both kept");
+    CHECK(g_preview.format == HAL_PIXEL_FORMAT_RGBA_8888 && g_preview.max_buffers >= 1, "preview: format 0x%x",
+          g_preview.format);
+    CHECK(configure(dev, 1) == 0, "all three");
+    CHECK(submit(dev, 1, still, 1, -1) == 0, "still request");
+    wait_results(2, 15);
+    CHECK(g_fw.results == 2 && g_fw.jpeg_ok[1], "results %d, JPEG %d", g_fw.results, g_fw.jpeg_ok[1]);
+    /* A new stream that asks for RGBA_8888 by itself is still not one of ours. */
+    memset(&other, 0, sizeof(other));
+    other.stream_type = CAMERA3_STREAM_OUTPUT;
+    other.width = 960;
+    other.height = 720;
+    other.format = HAL_PIXEL_FORMAT_RGBA_8888;
+    list[0] = &other;
+    c.num_streams = 1;
+    CHECK(dev->ops->configure_streams(dev, &c) == -EINVAL, "a new RGBA_8888 stream is refused");
+    dev->common.close(&dev->common);
+}
+
+/* Outputs with a 4:3, square or upright picture come from the whole height of the sensor, a 16:9 one from the
+ * quick mode; new sizes in an open camera change from one to the other. */
+static void case_device_field(void)
+{
+    static const struct {
+        uint32_t pw, ph, jw, jh;
+        int mode;
+    } s[] = {
+        {1280, 720, 3280, 1852, 0}, {960, 720, 3280, 2464, 3}, {720, 720, 2464, 2464, 3},
+        {1280, 720, 1920, 1080, 0}, {540, 720, 1848, 2464, 3},
+    };
+    struct fake_cam *rear;
+    camera3_device_t *dev;
+    const camera_metadata_t *preview, *still;
+    camera3_stream_t *list[2] = {&g_preview, &g_jpeg};
+    camera3_stream_configuration_t c;
+    uint32_t f = 0;
+    size_t i;
+
+    fake_reset(1, 1, &rear, NULL);
+    if (make_cam(1) < 0)
+        return;
+    dev = open_dev();
+    if (dev == NULL)
+        return;
+    preview = dev->ops->construct_default_request_settings(dev, CAMERA3_TEMPLATE_PREVIEW);
+    still = dev->ops->construct_default_request_settings(dev, CAMERA3_TEMPLATE_STILL_CAPTURE);
+    for (i = 0; i < sizeof(s) / sizeof(s[0]); i++) {
+        CHECK(configure(dev, 1) == 0, "fresh streams");
+        g_preview.format = HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED;
+        g_preview.width = s[i].pw;
+        g_preview.height = s[i].ph;
+        g_jpeg.width = s[i].jw;
+        g_jpeg.height = s[i].jh;
+        g_yuv.width = 0;
+        memset(&c, 0, sizeof(c));
+        c.num_streams = 2;
+        c.streams = list;
+        c.operation_mode = CAMERA3_STREAM_CONFIGURATION_NORMAL_MODE;
+        CHECK(dev->ops->configure_streams(dev, &c) == 0, "preview %ux%u, photo %ux%u", s[i].pw, s[i].ph, s[i].jw,
+              s[i].jh);
+        CHECK(submit(dev, f++, preview, 0, -1) == 0, "a preview request");
+        wait_results((int)f, 10);
+        CHECK(rear->mode == s[i].mode, "preview %ux%u: mode %d, not %d", s[i].pw, s[i].ph, rear->mode, s[i].mode);
+        CHECK(submit(dev, f++, still, 1, -1) == 0, "a photo request");
+        CHECK(submit(dev, f++, preview, 0, -1) == 0, "a preview request after it");
+        wait_results((int)f, 15);
+        CHECK(g_fw.jpeg_ok[f - 2], "photo %ux%u", s[i].jw, s[i].jh);
+        CHECK(rear->mode == s[i].mode, "after the photo: mode %d, not %d", rear->mode, s[i].mode);
+    }
+    CHECK(g_fw.errors_request + g_fw.errors_buffer + g_fw.errors_device == 0, "no error");
+    dev->common.close(&dev->common);
 }
 
 static void case_device_flush_and_errors(void)
@@ -773,6 +879,8 @@ static const struct {
     {"static_front", case_static_front},
     {"static_torch_only", case_static_torch_only},
     {"device_flow", case_device_flow},
+    {"device_add_jpeg", case_device_add_jpeg},
+    {"device_field", case_device_field},
     {"device_flush_and_errors", case_device_flush_and_errors},
     {"device_dead_camera", case_device_dead_camera},
 };

@@ -8,7 +8,7 @@
  * hw_get_module("camera"): ro.hardware.camera=q20 (camera.prop). Module API 2.4 (set_torch_mode), device API 3.3.
  *
  * Cameras, found once when the provider starts (nothing is powered for that):
- *   "0"  rear: the capture node "q20-rear" (S5K3H7 or OV8835, test kernel with q20_cam=v4l2), with the torch
+ *   "0"  rear: the capture node "q20-rear" (S5K3H7 or OV8835, boot word q20_cam=v4l2), with the torch
  *        as its flash unit when the torch node exists (q20_torch=on). Without the capture node but with the
  *        torch: the torch-only camera of before (back-facing, flash unit, no capability, open fails), so the
  *        flashlight tile keeps working.
@@ -28,7 +28,7 @@
  * -EUSERS (the kernel refused or the node could not be written), which become a CameraAccessException.
  *
  * Properties (read when the provider starts):
- *   persist.vendor.camera.q20.hyperfocal  lens DAC code of the preview focus (default: the driver's default)
+ *   persist.vendor.camera.q20.hyperfocal  lens DAC code where nothing can be focused on (default 325)
  *   persist.vendor.camera.q20.latency     frames from an exposure write to its first frame (default 2)
  *   persist.vendor.camera.q20.black_rear, .black_front   raw black level, 10-bit (default 64 and 42)
  *   persist.vendor.camera.q20.capture     0: offer the torch-only camera even when capture nodes exist
@@ -94,22 +94,28 @@ static void report(void *ctx, int on)
  * at run time. Left here: facing, mounting, the optics (the phone's specification: 8 MP f/2.2 autofocus with
  * LED flash, 2 MP fixed-focus front) and the width of the picture on the sensor for the widest mode (S5K3H7:
  * 3280 x 1.12 um; MT9D015: 1612 x 1.75 um), which gives the field of view together with the focal length.
+ *
+ * The lens codes come from sweeps on a Classic with the OV8835. Up to 260 the lens stays at its stop; from there on
+ * it moves out by 0.6 um a code, less towards the end (seen from the picture, which grows with it). Things 3 to 4 m away
+ * were sharpest at 324, so infinity is at 316, and 744, the end, is 6 cm. Modules differ by some tens of codes: a search
+ * begins well before infinity, and only the place of rest and the distances reported go by these numbers.
  */
 struct sensor_facts {
     const char *card;
     int facing, orientation;
     float width_mm, fnumber, focal_mm, min_focus_diopters, hyperfocal_diopters;
     int fixed_focus;
+    int focus_first, focus_far, focus_rest; /* lens codes: where a search begins, infinity, the hyperfocal distance */
     int black;  /* raw black level, 10-bit (BB10's tuning, kernel interface notes section 6) */
     const char *model;
 };
 
 static const struct sensor_facts k_rear = {
-    Q20_CARD_REAR, CAMERA_FACING_BACK, Q20_REAR_ORIENTATION, 3.674f, 2.2f, 3.5f, 10.0f, 0.5f, 0, 64,
+    Q20_CARD_REAR, CAMERA_FACING_BACK, Q20_REAR_ORIENTATION, 3.674f, 2.2f, 3.5f, 16.0f, 0.4f, 0, 220, 316, 325, 64,
     "BlackBerry Classic",
 };
 static const struct sensor_facts k_front = {
-    Q20_CARD_FRONT, CAMERA_FACING_FRONT, Q20_FRONT_ORIENTATION, 2.821f, 2.8f, 1.9f, 0.0f, 0.0f, 1, 42,
+    Q20_CARD_FRONT, CAMERA_FACING_FRONT, Q20_FRONT_ORIENTATION, 2.821f, 2.8f, 1.9f, 0.0f, 0.0f, 1, 0, 0, 0, 42,
     "BlackBerry Classic",
 };
 
@@ -117,14 +123,15 @@ static int add_capture_camera(const struct sensor_facts *f, int has_flash)
 {
     struct q20_cam *cam = &g_cams[g_ncams];
     struct q20_node_info node;
-    int preview, still, rc;
+    struct q20_field quick, whole;
+    int rc;
 
     rc = q20_v4l2_find(&q20_sys_libc, f->card, &node);
     if (rc < 0) {
         ALOGI("no capture node \"%s\" (a kernel without q20_cam=v4l2, or the sensor is absent)", f->card);
         return rc;
     }
-    if (q20_engine_pick_modes(&node, &preview, &still) < 0) {
+    if (q20_engine_pick_modes(&node, &quick, &whole) < 0) {
         ALOGE("%s (%s): no usable sensor mode", f->card, node.path);
         return -EINVAL;
     }
@@ -136,10 +143,10 @@ static int add_capture_camera(const struct sensor_facts *f, int has_flash)
     cam->has_flash = has_flash;
     cam->cfg.sys = &q20_sys_libc;
     cam->cfg.node = node;
-    cam->cfg.preview_mode = preview;
-    cam->cfg.still_mode = still;
-    cam->cfg.active_w = node.modes[still].width;
-    cam->cfg.active_h = node.modes[still].height;
+    cam->cfg.quick = quick;
+    cam->cfg.whole = whole;
+    cam->cfg.active_w = whole.w;
+    cam->cfg.active_h = whole.h;
     cam->cfg.black = property_get_int32(f->facing == CAMERA_FACING_BACK ? "persist.vendor.camera.q20.black_rear"
                                                                          : "persist.vendor.camera.q20.black_front",
                                         f->black);
@@ -149,8 +156,10 @@ static int add_capture_camera(const struct sensor_facts *f, int has_flash)
     cam->cfg.has_flash = has_flash;
     cam->cfg.fixed_focus = f->fixed_focus || !node.focus.present;
     cam->cfg.min_focus_diopters = cam->cfg.fixed_focus ? 0.0f : f->min_focus_diopters;
-    cam->cfg.hyperfocal = property_get_int32("persist.vendor.camera.q20.hyperfocal",
-                                             node.focus.present ? node.focus.def : 0);
+    cam->cfg.focus_min = f->focus_first > node.focus.min ? f->focus_first : node.focus.min;
+    cam->cfg.focus_max = node.focus.max;
+    cam->cfg.focus_far = f->focus_far;
+    cam->cfg.hyperfocal = property_get_int32("persist.vendor.camera.q20.hyperfocal", f->focus_rest);
     cam->cfg.fnumber = f->fnumber;
     cam->cfg.focal_mm = f->focal_mm;
     cam->cfg.make = "BlackBerry";
@@ -171,7 +180,7 @@ static int add_capture_camera(const struct sensor_facts *f, int has_flash)
     }
     cam->hyperfocal_diopters = cam->cfg.fixed_focus ? 0.0f : f->hyperfocal_diopters;
     cam->resource_cost = 100;
-    if (q20_streams_build(&node, preview, still, &cam->streams) < 0) {
+    if (q20_streams_build(&node, &quick, &whole, &cam->streams) < 0) {
         ALOGE("%s: no output size can be offered", f->card);
         return -EINVAL;
     }
@@ -180,10 +189,9 @@ static int add_capture_camera(const struct sensor_facts *f, int has_flash)
         ALOGE("%s: characteristics could not be built", f->card);
         return -ENOMEM;
     }
-    ALOGI("camera %d: %s-facing %s at %s, %d modes, preview %dx%d, still %dx%d, %d JPEG sizes, flash unit %s",
-          cam->id, f->facing == CAMERA_FACING_BACK ? "back" : "front", node.card, node.path, node.n_modes,
-          node.modes[preview].width, node.modes[preview].height, node.modes[still].width, node.modes[still].height,
-          cam->streams.n_jpeg, has_flash ? "= the torch" : "none");
+    ALOGI("camera %d: %s-facing %s at %s, %d modes, photos of %dx%d%s, %d JPEG sizes, flash unit %s", cam->id,
+          f->facing == CAMERA_FACING_BACK ? "back" : "front", node.card, node.path, node.n_modes, whole.w, whole.h,
+          whole.h > quick.h ? " and a quick 16:9 field" : "", cam->streams.n_jpeg, has_flash ? "= the torch" : "none");
     g_ncams++;
     return 0;
 }
@@ -353,6 +361,12 @@ static int q20_open(const hw_module_t *module, const char *id, hw_device_t **dev
         } else if (q20_torch_is_on(g_torch)) {
             q20_torch_set(g_torch, 0);
         }
+    }
+    {
+        /* Read at every open: the time zone follows the network and the settings. */
+        char tz[PROPERTY_VALUE_MAX];
+        property_get("persist.sys.timezone", tz, "");
+        cam->cfg.mains_hz = q20_mains_hz(tz);
     }
     rc = q20_hal3_open(cam, module, device);
     if (rc < 0) {

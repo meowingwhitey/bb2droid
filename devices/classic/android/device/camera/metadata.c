@@ -669,7 +669,6 @@ camera_metadata_t *q20_meta_result(const struct q20_cam *cam, const camera_metad
     size_t data = settings ? get_camera_metadata_data_count(settings) : 0;
     camera_metadata_t *m = allocate_camera_metadata(entries + 32, data + 512);
     int32_t crop[4];
-    int64_t skew;
     float focus = res->focus_diopters;
 
     if (m == NULL)
@@ -682,9 +681,7 @@ camera_metadata_t *q20_meta_result(const struct q20_cam *cam, const camera_metad
     set(m, ANDROID_SENSOR_EXPOSURE_TIME, &res->exposure_ns, 1);
     set(m, ANDROID_SENSOR_SENSITIVITY, &res->iso, 1);
     set(m, ANDROID_SENSOR_FRAME_DURATION, &res->frame_ns, 1);
-    /* Readout of the active lines: about 90 % of the frame time in every mode of these sensors. */
-    skew = res->frame_ns / 10 * 9;
-    set(m, ANDROID_SENSOR_ROLLING_SHUTTER_SKEW, &skew, 1);
+    set(m, ANDROID_SENSOR_ROLLING_SHUTTER_SKEW, &res->readout_ns, 1);
     set_u8(m, ANDROID_CONTROL_AE_STATE, (uint8_t)res->ae_state);
     set_u8(m, ANDROID_CONTROL_AF_STATE, (uint8_t)res->af_state);
     set_u8(m, ANDROID_CONTROL_AWB_STATE, (uint8_t)res->awb_state);

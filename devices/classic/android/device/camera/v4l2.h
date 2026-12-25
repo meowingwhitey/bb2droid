@@ -10,7 +10,9 @@
  * one format per node, 10-bit Bayer, the fourcc carrying the order: QCOM-packed from the PIX0/VFE path (the
  * default: 'QR10' 'Qg10' 'QG10' 'QB10', 6 pixels per 64-bit word, lines padded to 16 bytes) or MIPI RAW10 from
  * an RDI path ('pRAA' 'pgAA' 'pGAA' 'pBAA'); the line stride is the driver's bytesperline,
- * discrete sizes with one fixed frame interval each, controls EXPOSURE (microseconds), GAIN (1/256 x),
+ * discrete sizes with one frame interval each, controls EXPOSURE (microseconds), GAIN (1/256 x),
+ * EXPOSURE_AUTO_PRIORITY (1: an exposure longer than the mode's frame makes the frame longer; a driver without
+ * it, the kernels before patch 0159, clamps the exposure to the frame),
  * FOCUS_ABSOLUTE (lens DAC code, rear), a colour-bar test pattern and two read-only values (line time, lines
  * per frame). Timestamps are CLOCK_MONOTONIC at the start of readout. The first 3 frames after STREAMON are
  * not delivered. Only one camera can be powered; closing the owning handle powers it down at once.
@@ -56,7 +58,7 @@ extern const struct q20_sys q20_sys_libc;
 
 struct q20_mode {
     int width, height;
-    int64_t frame_ns;  /* fixed frame interval of the mode */
+    int64_t frame_ns;  /* frame interval of the mode (a long exposure can make a frame longer) */
 };
 
 struct q20_range {
@@ -77,6 +79,7 @@ struct q20_node_info {
     struct q20_range gain;      /* 1/256 x */
     struct q20_range focus;     /* DAC code */
     struct q20_range pattern;
+    struct q20_range stretch;   /* EXPOSURE_AUTO_PRIORITY */
 };
 
 /* Opens the node, checks it is a streaming capture node with a raw Bayer format, and fills info.

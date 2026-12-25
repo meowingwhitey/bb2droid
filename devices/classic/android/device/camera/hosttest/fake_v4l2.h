@@ -8,8 +8,10 @@
  * to 16 bytes) or MIPI RAW10 (fake_cam.fourcc; the order is in the fourcc), discrete sizes with one frame
  * interval each, MMAP buffers (2..6, at least 2 queued before STREAMON), the first 3 frames after STREAMON not
  * delivered, sequence numbers with gaps for dropped frames, CLOCK_MONOTONIC timestamps at the start of readout,
- * EXPOSURE in microseconds clamped to the mode, GAIN in 1/256 clamped to the node's range, FOCUS_ABSOLUTE, a
- * colour-bar test pattern, controls that reach the frames two frames after they are written.
+ * EXPOSURE in microseconds clamped to the mode, or to 250 ms with EXPOSURE_AUTO_PRIORITY at 1 (a frame is then as
+ * long as its exposure needs; kernel patch 0159), GAIN in 1/256 clamped to the node's range, FOCUS_ABSOLUTE, a
+ * colour-bar test pattern. Exposure and gain reach the frames two frames after they are written; the lens sets off at
+ * once and is there 8 ms later: a frame whose texture was exposed meanwhile shows it blurred.
  *
  * Frames are made in real time (one per frame interval) from a synthetic scene: six colour patches, a grey
  * background and a fine texture in the centre whose contrast falls off with the distance of the lens from its
@@ -41,6 +43,7 @@ struct fake_mode {
     int w, h;
     int64_t frame_ns;
     int exp_max_us;
+    int above, rows;        /* sensor rows of the picture: how many above the quick mode's, and how many of them there are */
 };
 
 struct fake_cam {
@@ -53,6 +56,8 @@ struct fake_cam {
     int gain_min, gain_max;
     int has_focus, focus_max, focus_def;
     int black;
+    int no_stretch;         /* 1: a kernel without EXPOSURE_AUTO_PRIORITY (before patch 0159) */
+    int line_ns;            /* exposures are kept in whole lines of this length, as in the driver (0: to the us) */
     /* The scene. */
     float illum[3];         /* illuminant colour */
     float light;            /* scene brightness */
@@ -68,6 +73,8 @@ struct fake_cam {
     /* Counters the tests read. */
     int streamons, streamoffs, delivered, s_ctrls, focus_writes;
     int exp_us, gain, focus, pattern;   /* last written */
+    int stretch;            /* EXPOSURE_AUTO_PRIORITY, last written */
+    int exp_us_max;         /* longest exposure of a stream since the reset */
     int mode;               /* current format */
     int streaming;
 };
@@ -76,7 +83,7 @@ struct fake_cam {
 extern const struct q20_sys fake_sys;
 
 /* Resets the driver to two nodes: rear (S5K3H7-like: QCOM-packed GRBG, 1640x926@60, 3280x2464@24, 3280x1852@30,
- * gain 1x..16x, lens 0..744) as /dev/video0 and front (A2030-like: QCOM-packed GRBG, 1612x1208@29.8, gain
+ * and, last, the OV8835's 1640x1232@30, which nmodes = 3 takes away; gain 1x..16x, lens 0..744) as /dev/video0 and front (A2030-like: QCOM-packed GRBG, 1612x1208@29.8, gain
  * 1.4375x..14.375x, fixed focus) as /dev/video1. rear_present/front_present 0 removes a node. Returns the two (NULL when absent). */
 void fake_reset(int rear_present, int front_present, struct fake_cam **rear, struct fake_cam **front);
 

@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenzo Giannoccaro <93546162+giannoccarol@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:05:24 +0100
+Subject: [PATCH] mm: compaction: keep the skip bit out of the next block's
+ type
+
+A pageblock has four bits: three for its migrate type and one that lets
+compaction skip it. get, set and clear_pageblock_skip() covered two bits
+from the skip bit on, and the second one is the lowest bit of the next
+pageblock's type. Marking a block made a MIGRATE_ISOLATE neighbour (5)
+MIGRATE_CMA (4), a MIGRATE_RESERVE one (3) MIGRATE_MOVABLE and a
+MIGRATE_RECLAIMABLE one (1) MIGRATE_UNMOVABLE.
+
+alloc_contig_range() ran into it whenever its range covered two
+pageblocks or more and was free already: isolate_migratepages_range()
+found nothing to isolate and marked the first block, and the second was
+not isolated any more. Then test_pages_isolated() failed at once, or
+undo_isolate_page_range() left the block out: its free pages stayed on
+the isolate list, uncounted, and the next call over the block took them
+out of NR_FREE_PAGES a second time.
+
+Seen on a phone on 2026-12-24 with the rear camera: the second picture
+did not get its buffers of 8 MB ("every range tried was busy", three
+ranges in 1.5 ms), every allocation across two pageblocks lost 4 MB of
+the Normal zone's free counter, 128 MB after 24 starts, and the zone had
+no MIGRATE_RESERVE block left. The loop of stream starts for which the
+capture driver keeps its freed blocks ended with the counter at 0 and
+130 free blocks of 4 MB on the lists after about 12 s of up to ten
+starts a second, so it most likely lost its memory the same way.
+
+Both corrections are in Linux since 3.7 and 3.13. This kernel took the
+change they belong to without them: 627260595ca6 for the bit ranges, and
+6815bf3f233e, with which alloc_contig_range(), which ignores the skip
+hints, does not set them either.
+---
+ include/linux/pageblock-flags.h | 6 +++---
+ mm/compaction.c                 | 4 ++++
+ 2 files changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/include/linux/pageblock-flags.h b/include/linux/pageblock-flags.h
+index eed27f4f..be655e4a 100644
+--- a/include/linux/pageblock-flags.h
++++ b/include/linux/pageblock-flags.h
+@@ -71,13 +71,13 @@ void set_pageblock_flags_group(struct page *page, unsigned long flags,
+ #ifdef CONFIG_COMPACTION
+ #define get_pageblock_skip(page) \
+ 			get_pageblock_flags_group(page, PB_migrate_skip,     \
+-							PB_migrate_skip + 1)
++							PB_migrate_skip)
+ #define clear_pageblock_skip(page) \
+ 			set_pageblock_flags_group(page, 0, PB_migrate_skip,  \
+-							PB_migrate_skip + 1)
++							PB_migrate_skip)
+ #define set_pageblock_skip(page) \
+ 			set_pageblock_flags_group(page, 1, PB_migrate_skip,  \
+-							PB_migrate_skip + 1)
++							PB_migrate_skip)
+ #endif /* CONFIG_COMPACTION */
+ 
+ #define get_pageblock_flags(page) \
+diff --git a/mm/compaction.c b/mm/compaction.c
+index 0a27104e..113f0455 100644
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -132,6 +132,10 @@ static void update_pageblock_skip(struct compact_control *cc,
+ 			bool migrate_scanner)
+ {
+ 	struct zone *zone = cc->zone;
++
++	if (cc->ignore_skip_hint)
++		return;
++
+ 	if (!page)
+ 		return;
+ 

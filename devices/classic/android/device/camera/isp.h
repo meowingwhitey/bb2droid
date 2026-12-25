@@ -9,8 +9,9 @@
  *   raw Bayer (8 bit, MIPI RAW10 packed, QCOM-packed 10 bit (6 pixels per 64-bit word), or 10 bit in 16-bit
  *   words)
  *     -> black level, white balance and digital gain, sRGB tone curve: one 1024-entry table per colour
- *     -> demosaic: "quad" (each 2x2 Bayer cell gives one RGB pixel, half resolution, cheap) for preview,
- *        bilinear (every pixel, full resolution) when the output is larger than half the crop
+ *     -> demosaic: "quad" (each 2x2 Bayer cell gives one RGB pixel, half resolution, cheap) for preview
+ *        (preview.c: a loop of its own, made for speed), bilinear (every pixel, full resolution) when the
+ *        output is larger than half the crop
  *     -> bilinear resampling to the output size, crop for zoom and aspect ratio
  *     -> RGBA/RGBX/BGRA 8888, RGB 888, or YUV 4:2:0 (planar or semi-planar, any plane order)
  *   and the statistics the 3A loop needs (mean colour, luma histogram, clipped share, focus contrast).
@@ -102,9 +103,25 @@ int q20_rowsrc_new(struct q20_rowsrc **out, const struct q20_raw *raw, const str
 const uint8_t *q20_rowsrc_next(struct q20_rowsrc *src);
 void q20_rowsrc_free(struct q20_rowsrc *src);
 
-/* Renders a whole output picture. 0, or a negative errno (-EINVAL for a bad image, -ENOMEM). */
+/* 0 when out has a size, its pointers and wide enough lines, -EINVAL otherwise. */
+int q20_isp_check(const struct q20_image *out);
+
+/* Renders a whole output picture. 0, or a negative errno (-EINVAL for a bad image, -ENOMEM). Quality 0 goes
+ * through q20_preview_render(). */
 int q20_isp_render(const struct q20_raw *raw, const struct q20_rect *crop, const struct q20_tone *tone,
                    const struct q20_image *out, int quality);
+
+/*
+ * preview.c: the picture of quality 0 for the preview and video frames, within 3 levels of what the row source
+ * makes with quality 0. It goes into n images of one size (the preview, and the same picture for the app or for
+ * the video encoder) for little more than one costs. 0 or a negative errno, as q20_isp_render().
+ */
+int q20_preview_render(const struct q20_raw *raw, const struct q20_rect *crop, const struct q20_tone *tone,
+                       const struct q20_image *out, int n);
+/* The focus measure of q20_isp_stats() in the window f (raw coordinates); 0 where all of it is burnt out. */
+double q20_preview_contrast(const struct q20_raw *raw, int black, struct q20_rect f);
+/* For the test: 0 runs the plain loops where the NEON ones are built in, 1 (the start) the NEON ones. */
+void q20_preview_neon(int on);
 
 /* Statistics of one raw frame. Means are linear, black level removed, on the 10-bit scale. */
 #define Q20_HIST_BINS 64
@@ -114,7 +131,9 @@ struct q20_stats {
     double clipped;         /* share of sampled cells with a clipped channel, 0..1 */
     uint32_t hist[Q20_HIST_BINS]; /* luma of the sampled cells, linear, 0..white-black */
     uint32_t samples;
-    double contrast;        /* focus measure in the focus window (mean absolute green difference) */
+    double contrast;        /* focus measure in the focus window: the mean square of the green differences over the
+                             * square of the mean green, x 1000 (blur wipes out the edge of an object in the squares,
+                             * in the plain differences it only wipes out texture) */
 };
 
 /*

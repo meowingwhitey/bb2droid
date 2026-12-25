@@ -44,8 +44,12 @@ static int stride_of(uint32_t fourcc, int w)
 }
 
 #define OFFSET_STEP 0x1000000
+/* Longest exposure with longer frames allowed (Q20_CAP_FRAME_MAX_US less the margin of a sensor). */
+#define STRETCH_MAX_US 249000
 #define MAX_BUF 6
 #define HISTORY 16
+/* The lens needs this long to come to rest. */
+#define LENS_NS 8000000LL
 
 struct state {
     struct fake_cam cam;
@@ -64,12 +68,17 @@ struct state {
     } done[MAX_BUF + 1];
     int ndone;
     uint32_t next_seq;         /* next frame the sensor makes */
-    int64_t t0;
+    int64_t next_ts;           /* and when it is there */
     struct {
         uint32_t from;
-        int exp_us, gain, focus, pattern;
+        int exp_us, gain, pattern;
     } hist[HISTORY];
     int nhist;
+    struct {
+        int64_t when;
+        int pos;
+    } lens[HISTORY];           /* where the lens was sent, and when */
+    int nlens;
     int stalled;
     /* The last picture made and what it was made from (making a 6 MP frame costs more than a frame time on a
      * slow machine; the scene changes only with the settings). */
@@ -127,10 +136,11 @@ void fake_reset(int rear_present, int front_present, struct fake_cam **rear, str
     {
         struct fake_cam *c = &g_nodes[0].cam;
         c->card = Q20_CARD_REAR;
-        c->nmodes = 3;
-        c->modes[0] = (struct fake_mode){1640, 926, 16651000, 16588};
-        c->modes[1] = (struct fake_mode){3280, 2464, 41657000, 41594};
-        c->modes[2] = (struct fake_mode){3280, 1852, 33326000, 33263};
+        c->nmodes = 4;
+        c->modes[0] = (struct fake_mode){1640, 926, 16651000, 16588, 0, 1852};
+        c->modes[1] = (struct fake_mode){3280, 2464, 41657000, 41594, 306, 2464};
+        c->modes[2] = (struct fake_mode){3280, 1852, 33326000, 33263, 0, 1852};
+        c->modes[3] = (struct fake_mode){1640, 1232, 33352000, 33289, 306, 2464};
         c->gain_min = 256;
         c->gain_max = 4096;
         c->has_focus = 1;
@@ -144,7 +154,7 @@ void fake_reset(int rear_present, int front_present, struct fake_cam **rear, str
         struct fake_cam *c = &g_nodes[1].cam;
         c->card = Q20_CARD_FRONT;
         c->nmodes = 1;
-        c->modes[0] = (struct fake_mode){1612, 1208, 33604000, 33604};
+        c->modes[0] = (struct fake_mode){1612, 1208, 33604000, 33604, 0, 1208};
         c->gain_min = 368;
         c->gain_max = 3680;
         c->gain = 368;
@@ -212,23 +222,51 @@ static int f_close(int fd)
 }
 
 /* The settings frame seq was taken with. */
-static void settings_at(const struct state *s, uint32_t seq, int *exp_us, int *gain, int *focus, int *pattern)
+static void settings_at(const struct state *s, uint32_t seq, int *exp_us, int *gain, int *pattern)
 {
     int i;
 
     *exp_us = s->cam.exp_us;
     *gain = s->cam.gain;
-    *focus = s->cam.focus;
     *pattern = s->cam.pattern;
     for (i = s->nhist - 1; i >= 0; i--) {
         if (s->hist[i].from <= seq) {
             *exp_us = s->hist[i].exp_us;
             *gain = s->hist[i].gain;
-            *focus = s->hist[i].focus;
             *pattern = s->hist[i].pattern;
             return;
         }
     }
+}
+
+/* A sensor row takes as long in every mode, so a picture with fewer rows than its frame has room for is read early. */
+static int line_ns(const struct fake_cam *c)
+{
+    return (int)(c->modes[0].frame_ns * 9 / 10 / c->modes[0].h);
+}
+
+/* Height in the quick mode's picture (0 to 1) of row y of a mode's. */
+static float scene_v(const struct fake_mode *m, const struct fake_mode *quick, float y)
+{
+    return (y / m->h * m->rows - m->above) / quick->rows;
+}
+
+/* Where the lens was while a frame's texture (0.55 to 0.85 of the quick mode's height) was exposed; -1: on its way. */
+static int lens_during(const struct state *s, int64_t ts, int exp_us)
+{
+    const struct fake_mode *m = &s->cam.modes[s->cam.mode], *q = &s->cam.modes[0];
+    int64_t readout = (int64_t)line_ns(&s->cam) * m->h;
+    int64_t from = ts - (int64_t)exp_us * 1000 + (int64_t)(readout * ((0.55 * q->rows + m->above) / m->rows));
+    int64_t to = ts + (int64_t)(readout * ((0.85 * q->rows + m->above) / m->rows));
+    int i, pos = s->nlens > 0 ? s->lens[0].pos : s->cam.focus;
+
+    for (i = 1; i < s->nlens; i++) {
+        if (s->lens[i].when + LENS_NS <= from)
+            pos = s->lens[i].pos;
+        else if (s->lens[i].when < to)
+            return -1;
+    }
+    return pos;
 }
 
 /* One line of 10-bit values into the node's layout. */
@@ -277,14 +315,15 @@ static float radiance(const struct fake_cam *c, float u, float v, int col, float
     return 0.20f;
 }
 
-static void make_frame(struct state *s, int index, uint32_t seq)
+static void make_frame(struct state *s, int index, uint32_t seq, int64_t ts)
 {
     const struct fake_cam *c = &s->cam;
     const struct fake_mode *m = &c->modes[c->mode];
     int exp_us, gain, focus, pattern, x, y;
     float scale, sharp, d;
 
-    settings_at(s, seq, &exp_us, &gain, &focus, &pattern);
+    settings_at(s, seq, &exp_us, &gain, &pattern);
+    focus = lens_during(s, ts, exp_us);
     if (c->make_ms > 0) {
         struct timespec ts = {c->make_ms / 1000, (long)(c->make_ms % 1000) * 1000000L};
         while (nanosleep(&ts, &ts) != 0 && errno == EINTR)
@@ -303,12 +342,12 @@ static void make_frame(struct state *s, int index, uint32_t seq)
     /* 0.20 grey, white light 1.0, 10 ms at 1x: 140 above black. */
     scale = c->light * exp_us * (gain / 256.0f) / 10000.0f * 700.0f;
     d = c->has_focus ? fabsf((float)(focus - c->best_focus)) / 60.0f : 0.0f;
-    sharp = 1.0f / (1.0f + d * d);
+    sharp = focus < 0 ? 0.0f : 1.0f / (1.0f + d * d);
     {
         int f = fmt_index(c->fourcc);
         uint16_t *row = malloc(sizeof(uint16_t) * (size_t)m->w);
         for (y = 0; y < m->h && row != NULL; y++) {
-            float v = (y + 0.5f) / m->h;
+            float v = scene_v(m, &c->modes[0], y + 0.5f);
             for (x = 0; x < m->w; x++) {
                 int col = k_fmts[f].cfa[y & 1][x & 1];
                 float r = radiance(c, (x + 0.5f) / m->w, v, col, sharp, x, y, pattern) * c->illum[col] * scale;
@@ -328,26 +367,51 @@ static void make_frame(struct state *s, int index, uint32_t seq)
         memcpy(s->cache, s->buf[index], s->len);
 }
 
+/* How long frame seq is: the mode's time, or its exposure and the mode's margin. */
+static int64_t frame_length(const struct state *s, uint32_t seq)
+{
+    const struct fake_mode *m = &s->cam.modes[s->cam.mode];
+    int exp_us, gain, pattern;
+    int64_t need;
+
+    settings_at(s, seq, &exp_us, &gain, &pattern);
+    need = (int64_t)exp_us * 1000 + (m->frame_ns - (int64_t)m->exp_max_us * 1000);
+    return need > m->frame_ns ? need : m->frame_ns;
+}
+
+/* The exposure the driver keeps. */
+static int clamp_exposure(const struct fake_cam *c, int us)
+{
+    int max = c->stretch ? STRETCH_MAX_US : c->modes[c->mode].exp_max_us;
+
+    us = us < 1 ? 1 : us > max ? max : us;
+    if (c->line_ns > 0) {
+        int64_t lines = ((int64_t)us * 1000 + c->line_ns / 2) / c->line_ns;
+        us = (int)(((lines < 1 ? 1 : lines) * c->line_ns + 500) / 1000);
+    }
+    return us;
+}
+
 /* Makes every frame whose time has come; a frame with no buffer queued is dropped. */
 static void advance(struct state *s)
 {
-    const struct fake_mode *m;
     int64_t t;
 
     if (!s->cam.streaming || s->stalled)
         return;
-    m = &s->cam.modes[s->cam.mode];
     t = now_ns();
-    while (s->t0 + (int64_t)(s->next_seq - 2) * m->frame_ns <= t) {
+    while (s->next_ts <= t) {
         uint32_t seq = s->next_seq++;
+        int64_t ts = s->next_ts;
+        s->next_ts += frame_length(s, s->next_seq);
         if (s->nqueued > 0 && s->ndone < MAX_BUF) {
             int index = s->queued[0];
             memmove(s->queued, s->queued + 1, sizeof(int) * (size_t)(s->nqueued - 1));
             s->nqueued--;
-            make_frame(s, index, seq);
+            make_frame(s, index, seq, ts);
             s->done[s->ndone].index = index;
             s->done[s->ndone].seq = seq;
-            s->done[s->ndone].ts = s->t0 + (int64_t)(seq - 2) * m->frame_ns;
+            s->done[s->ndone].ts = ts;
             s->done[s->ndone].error = 0;
             if (s->cam.stall_after > 0 && s->cam.delivered + s->ndone + 1 >= s->cam.stall_after) {
                 /* The driver gives up: this buffer comes back flagged, the stream is stopped. */
@@ -376,7 +440,6 @@ static void push_settings(struct state *s)
     s->hist[s->nhist].from = from;
     s->hist[s->nhist].exp_us = s->cam.exp_us;
     s->hist[s->nhist].gain = s->cam.gain;
-    s->hist[s->nhist].focus = s->cam.focus;
     s->hist[s->nhist].pattern = s->cam.pattern;
     s->nhist++;
 }
@@ -466,8 +529,7 @@ static int f_ioctl(int fd, unsigned long req, void *arg)
             }
         }
         c->mode = pick;
-        if (c->exp_us > c->modes[pick].exp_max_us)
-            c->exp_us = c->modes[pick].exp_max_us;
+        c->exp_us = clamp_exposure(c, c->exp_us);
         fill_fmt(s, f);
         return 0;
     }
@@ -553,16 +615,17 @@ static int f_ioctl(int fd, unsigned long req, void *arg)
         }
         c->streaming = 1;
         c->streamons++;
+        if (c->exp_us > c->exp_us_max)
+            c->exp_us_max = c->exp_us;
         s->stalled = 0;
         s->next_seq = 3;
-        s->t0 = now_ns();
         s->nhist = 0;
         s->hist[0].from = 0;
         s->hist[0].exp_us = c->exp_us;
         s->hist[0].gain = c->gain;
-        s->hist[0].focus = c->focus;
         s->hist[0].pattern = c->pattern;
         s->nhist = 1;
+        s->next_ts = now_ns() + frame_length(s, s->next_seq);
         return 0;
     case VIDIOC_STREAMOFF:
         c->streamoffs++;
@@ -587,7 +650,7 @@ static int f_ioctl(int fd, unsigned long req, void *arg)
             q->minimum = 0;
             q->maximum = c->focus_max;
             q->default_value = c->focus_def;
-        } else if (id == Q20_CID_TEST_PATTERN) {
+        } else if (id == Q20_CID_TEST_PATTERN || (id == V4L2_CID_EXPOSURE_AUTO_PRIORITY && !c->no_stretch)) {
             q->minimum = 0;
             q->maximum = 1;
         } else {
@@ -599,14 +662,28 @@ static int f_ioctl(int fd, unsigned long req, void *arg)
         struct v4l2_control *k = arg;
         c->s_ctrls++;
         if (k->id == V4L2_CID_EXPOSURE) {
-            int v = k->value < 1 ? 1 : k->value;
-            c->exp_us = v > c->modes[c->mode].exp_max_us ? c->modes[c->mode].exp_max_us : v;
+            c->exp_us = clamp_exposure(c, k->value);
+            if (c->streaming && c->exp_us > c->exp_us_max)
+                c->exp_us_max = c->exp_us;
+        } else if (k->id == V4L2_CID_EXPOSURE_AUTO_PRIORITY && !c->no_stretch) {
+            c->stretch = k->value != 0;
+            c->exp_us = clamp_exposure(c, c->exp_us);
         } else if (k->id == V4L2_CID_GAIN) {
             int v = k->value < c->gain_min ? c->gain_min : k->value > c->gain_max ? c->gain_max : k->value;
             c->gain = v / 8 * 8;
         } else if (k->id == V4L2_CID_FOCUS_ABSOLUTE && c->has_focus) {
+            if (s->nlens == 0) {
+                s->lens[0].when = 0;
+                s->lens[s->nlens++].pos = c->focus;
+            }
+            if (s->nlens == HISTORY) {
+                memmove(s->lens, s->lens + 1, sizeof(s->lens[0]) * (HISTORY - 1));
+                s->nlens--;
+            }
             c->focus = k->value < 0 ? 0 : k->value > c->focus_max ? c->focus_max : k->value;
             c->focus_writes++;
+            s->lens[s->nlens].when = now_ns();
+            s->lens[s->nlens++].pos = c->focus;
         } else if (k->id == Q20_CID_TEST_PATTERN) {
             c->pattern = k->value != 0;
         } else {
@@ -625,6 +702,10 @@ static int f_ioctl(int fd, unsigned long req, void *arg)
             k->value = c->focus;
         else if (k->id == Q20_CID_TEST_PATTERN)
             k->value = c->pattern;
+        else if (k->id == V4L2_CID_EXPOSURE_AUTO_PRIORITY && !c->no_stretch)
+            k->value = c->stretch;
+        else if (k->id == Q20_CID_LINE_TIME_NS)
+            k->value = line_ns(c);
         else
             return fail(EINVAL);
         return 0;

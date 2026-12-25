@@ -235,8 +235,13 @@ memory. It brings in the V4L2 core and videobuf2 and nothing else of `drivers/me
 Power comes from patch 0100's tables through `q20_cam_hold()`; this file writes nothing in the
 TLMM, the RPM or the PMIC. Sensor writes go through `q20_cap_i2c_write()` alone, which accepts the
 registers and values of BB10's tables of the fitted sensor (init, modes, stream on/off, colour bars)
-and, at runtime, only the exposure, gain and lens registers BB10 writes at runtime, inside BB10's
-ranges (`q20_cap_rt`, checked by `check-image.py` item 8c2). The SoC side: the camera clocks (found
+and, at runtime, only the exposure, gain, frame length and lens registers BB10 writes at runtime,
+inside BB10's ranges (`q20_cap_rt`, checked by `check-image.py` item 8c2). The frame length is the
+mode's, and an exposure is clamped to it, unless the client sets `V4L2_CID_EXPOSURE_AUTO_PRIORITY`
+(patch 0159): then an exposure longer than the mode's frame makes the frame longer, up to 250 ms, as
+BB10 does in low light. Without it the rear preview, whose frames last 16.6 ms, stayed dark in a
+room lit by a lamp.
+The SoC side: the camera clocks (found
 off as BB10 leaves them, written back as found afterwards), the VFE footswitch as
 `footswitch-8x60.c` does it, CSIPHY and CSID with BB10's register values, ISPIF and the VFE as the
 vendor VFE32 code sets up an RDI0 dump, and SCTLR.M of the VFE SMMU's context banks when found on.
@@ -269,7 +274,21 @@ and again takes its buffers from the CMA area once (patch 0152; the kernel ran o
 open and close cycles of the camera app without an `alloc_contig_range` failure, but such a loop
 has not occurred again): on the
 phone a loop of ten such starts a second ended with the Normal zone's free counter at 0 while its
-free lists held 563 MB. Where the count is lost in `mm/` is not known. A stall watchdog (no frame for 1 s, or 8 bus overflows in a row),
+free lists held 563 MB. Patch 0158 (in every configuration) corrects what most likely lost the
+count. A pageblock has three bits for its type and one that lets compaction skip it, and
+`set_pageblock_skip()` also cleared the lowest type bit of the block after it.
+`alloc_contig_range()` marks the blocks it has isolated, so in a range over two blocks or more the
+second one was not isolated any more: the allocation failed at once, or the block's 4 MB stayed on
+the isolate list and the next allocation took them out of the counter again. On a phone with the
+OV8835 the second full-size picture got no buffers, and 24 starts had cost 128 MB of the counter
+(2026-12-24, before the patch); with it, after more than 100 starts, none of it was missing. Both
+corrections are Linux's own, from 3.7 and 3.13 (627260595ca6 and 6815bf3f233e); this kernel had
+taken the change they belong to without them.
+Patch 0160 gives the OV8835 a fourth mode, 1640x1232 at 30 frames per second: binned like 1640x926,
+with the rows of 3280x2464. BB10 has no such mode. A 4:3 preview then shows what an 8 MP picture
+takes; from 1640x926 it would lack a quarter of the height. The other three modes, and the S5K3H7,
+are as before.
+A stall watchdog (no frame for 1 s, or 8 bus overflows in a row),
 an interrupt limit, close, suspend, reboot and the panic notifier stop the receiver and power down.
 The HAL contract is in the notes (`camera-v4l2-interface.md`); the test node:
 

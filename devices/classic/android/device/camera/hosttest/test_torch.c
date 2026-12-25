@@ -156,7 +156,8 @@ static void report(void *ctx, int on) {
         r_state_seen[r_count] = state;
         r_value[r_count++] = on;
     }
-    r_inside_set |= g_in_set;
+    /* Inside means on the caller's thread: the report thread can be at work before q20_torch_set() has returned. */
+    r_inside_set |= g_in_set && pthread_equal(pthread_self(), g_main);
     r_wrong_thread |= pthread_equal(pthread_self(), g_main);
     pthread_cond_broadcast(&r_cond);
     pthread_mutex_unlock(&r_lock);

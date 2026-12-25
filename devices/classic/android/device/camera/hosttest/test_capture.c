@@ -414,7 +414,7 @@ static void base_ctl(struct q20_ctl *c)
 
 static void case_ae_converges(void)
 {
-    struct q20_exposure_limits lim = {13000, 16588000, 16651000, 16651000, 1.0f, 16.0f, 2.0f};
+    struct q20_exposure_limits lim = {13000, 16588000, 16651000, 16651000, 1.0f, 16.0f, 2.0f, 50};
     struct q20_ctl ctl;
     static const double scenes[] = {3e-6, 3e-5, 3e-4, 3e-3};
     double target = 0.15 * 959, luma;
@@ -495,7 +495,7 @@ static void case_ae_converges(void)
 
 static void case_anti_banding(void)
 {
-    struct q20_exposure_limits lim = {13000, 33263000, 33326000, 33326000, 1.0f, 16.0f, 2.0f};
+    struct q20_exposure_limits lim = {13000, 33263000, 33326000, 33326000, 1.0f, 16.0f, 2.0f, 50};
     struct q20_ctl ctl;
     struct q20_ae ae;
     double luma;
@@ -511,6 +511,114 @@ static void case_anti_banding(void)
     q20_ae_init(&ae, &lim);
     ae_run(3e-4, 40, &ae, &lim, &ctl, &at, &luma, 0);
     CHECK(ae.want.exp_ns < 10000000, "bright: exposure %lld ns", (long long)ae.want.exp_ns);
+    /* AUTO goes by the mains frequency of the place. */
+    ctl.antibanding = Q20_ANTIBANDING_AUTO;
+    q20_ae_init(&ae, &lim);
+    ae_run(5e-6, 40, &ae, &lim, &ctl, &at, &luma, 0);
+    CHECK(ae.want.exp_ns >= 10000000 && ae.want.exp_ns % 10000000 == 0, "auto at 50 Hz: exposure %lld ns",
+          (long long)ae.want.exp_ns);
+    lim.mains_hz = 60;
+    q20_ae_init(&ae, &lim);
+    ae_run(5e-6, 40, &ae, &lim, &ctl, &at, &luma, 0);
+    CHECK(ae.want.exp_ns >= 8333333 && ae.want.exp_ns % 8333333 == 0, "auto at 60 Hz: exposure %lld ns",
+          (long long)ae.want.exp_ns);
+}
+
+static void case_mains_frequency(void)
+{
+    static const struct {
+        const char *zone;
+        int hz;
+    } k[] = {
+        {"Europe/Rome", 50}, {"Europe/London", 50}, {"Asia/Jakarta", 50}, {"Asia/Tokyo", 50}, {"Africa/Lagos", 50},
+        {"Australia/Sydney", 50}, {"America/New_York", 60}, {"America/Toronto", 60}, {"America/Mexico_City", 60},
+        {"America/Sao_Paulo", 60}, {"America/Bogota", 60}, {"America/Caracas", 60}, {"America/Indiana/Knox", 60},
+        {"America/Argentina/Buenos_Aires", 50}, {"America/Santiago", 50}, {"America/Santo_Domingo", 60},
+        {"America/Santarem", 60}, {"America/La_Paz", 50}, {"America/Montevideo", 50}, {"America/Jamaica", 50},
+        {"Asia/Seoul", 60}, {"Asia/Taipei", 60}, {"Asia/Manila", 60}, {"Asia/Riyadh", 60}, {"Asia/Shanghai", 50},
+        {"Pacific/Honolulu", 60}, {"Pacific/Auckland", 50}, {"Pacific/Midway", 50}, {"GMT", 50}, {"", 50},
+    };
+    unsigned i;
+
+    for (i = 0; i < sizeof(k) / sizeof(k[0]); i++)
+        CHECK(q20_mains_hz(k[i].zone) == k[i].hz, "%s: %d Hz", k[i].zone, q20_mains_hz(k[i].zone));
+    CHECK(q20_mains_hz(NULL) == 50, "no zone");
+}
+
+/* The exposure the AE settles on in a scene that needs total ms at 1x (as the engine asks: latency 2). */
+static struct q20_exposure settle(double total_ms, const struct q20_exposure_limits *lim, const struct q20_ctl *ctl,
+                                  int *state)
+{
+    struct q20_ae ae;
+    double luma;
+    int at;
+
+    q20_ae_init(&ae, lim);
+    ae_run(0.15 * 959 / (total_ms * 1e6), 200, &ae, lim, ctl, &at, &luma, 0);
+    if (state)
+        *state = ae.state;
+    return ae.want;
+}
+
+/* Where the light goes: 1/30 s before gain, longer frames only in the dark and only where the request has room. */
+static void case_ae_long_frames(void)
+{
+    /* The rear sensor's preview mode as the driver gives it, and its still mode. */
+    const struct q20_exposure_limits pre = {17000, 16402000, 16651000, 250000000, 1.0f, 15.0f, 2.0f, 50};
+    const struct q20_exposure_limits old = {17000, 16402000, 16651000, 16651000, 1.0f, 15.0f, 2.0f, 50};
+    const struct q20_exposure_limits full = {17000, 33087000, 33322000, 250000000, 1.0f, 15.0f, 2.0f, 50};
+    struct q20_exposure_limits us = pre;
+    struct q20_exposure e, s;
+    struct q20_ctl ctl;
+    double ms;
+    int state;
+
+    base_ctl(&ctl);
+    ctl.antibanding = Q20_ANTIBANDING_AUTO;
+    /* Daylight and a bright room: inside the sensor's own frame, so that every second frame makes 30 per second. */
+    for (ms = 0.1; ms < 27.0; ms *= 1.3) {
+        e = settle(ms, &pre, &ctl, NULL);
+        CHECK(e.exp_ns <= pre.exp_max_ns && e.frame_ns == pre.frame_ns, "%.1f ms: exposure %lld ns, frame %lld ns", ms,
+              (long long)e.exp_ns, (long long)e.frame_ns);
+    }
+    /* A room in the evening: still 30 frames per second. */
+    e = settle(150.0, &pre, &ctl, &state);
+    CHECK(e.exp_ns == 30000000 && e.again > 3.8f && e.again < 6.5f && e.frame_ns < 33400000,
+          "evening: %lld ns at %.1fx, frame %lld ns", (long long)e.exp_ns, e.again, (long long)e.frame_ns);
+    CHECK(state == Q20_AE_STATE_CONVERGED, "evening: state %d", state);
+    /* Darker: longer frames, never longer than the range allows, always whole periods, converged at the end. */
+    e = settle(600.0, &pre, &ctl, NULL);
+    CHECK(e.exp_ns == 50000000, "dark: %lld ns", (long long)e.exp_ns);
+    e = settle(5000.0, &pre, &ctl, &state);
+    CHECK(e.exp_ns == 60000000 && e.again > 14.9f && e.dgain > 1.99f && e.frame_ns <= 66700000,
+          "darkest: %lld ns at %.1fx %.1fx, frame %lld ns", (long long)e.exp_ns, e.again, e.dgain,
+          (long long)e.frame_ns);
+    CHECK(state == Q20_AE_STATE_CONVERGED, "darkest: state %d (nothing more can be done)", state);
+    /* A still takes the time first. */
+    ctl.intent = Q20_INTENT_STILL_CAPTURE;
+    s = settle(250.0, &full, &ctl, NULL);
+    ctl.intent = Q20_INTENT_PREVIEW;
+    e = settle(250.0, &pre, &ctl, NULL);
+    CHECK(s.exp_ns == 50000000 && e.exp_ns == 30000000 && s.again < e.again, "still %lld ns at %.1fx, preview %lld at %.1fx",
+          (long long)s.exp_ns, s.again, (long long)e.exp_ns, e.again);
+    /* A fixed 30 frames per second (video): no longer frame, however dark. */
+    ctl.fps_min = 30;
+    e = settle(5000.0, &pre, &ctl, &state);
+    CHECK(e.exp_ns == 30000000 && e.frame_ns <= 33400000, "fixed 30: %lld ns, frame %lld ns", (long long)e.exp_ns,
+          (long long)e.frame_ns);
+    CHECK(state == Q20_AE_STATE_CONVERGED, "fixed 30: state %d", state);
+    ctl.fps_min = 15;
+    /* A driver that cannot make a frame longer: whole periods inside the mode's frame. */
+    e = settle(600.0, &old, &ctl, &state);
+    CHECK(e.exp_ns == 10000000 && e.frame_ns == old.frame_ns, "old driver: %lld ns", (long long)e.exp_ns);
+    CHECK(state == Q20_AE_STATE_CONVERGED, "old driver in the dark: state %d", state);
+    /* 60 Hz: two periods are a little more than the preview mode's frame takes. */
+    us.mains_hz = 60;
+    e = settle(25.0, &us, &ctl, NULL);
+    CHECK(e.exp_ns == 16666666 && e.frame_ns < 17000000, "60 Hz: %lld ns, frame %lld ns", (long long)e.exp_ns,
+          (long long)e.frame_ns);
+    e = settle(150.0, &us, &ctl, NULL);
+    CHECK(e.exp_ns == 33333332, "60 Hz, evening: %lld ns", (long long)e.exp_ns);
 }
 
 static void case_awb_grey_world(void)
@@ -542,66 +650,364 @@ static void case_awb_grey_world(void)
     CHECK(awb.state == Q20_AWB_STATE_INACTIVE && awb.gain[2] > awb.gain[0], "incandescent preset");
 }
 
-static double contrast_at(int pos, int best)
-{
-    double d = (pos - best) / 60.0;
-    return 50.0 / (1.0 + d * d) + 5.0;
-}
+/* The focus measure against the lens code, 216 to 744 in steps of 12, x 1000 of its best: four windows of one picture
+ * the phone took on a table (2026-12-25, OV8835). A chair 0.7 m away with a mesh back (fine detail: a narrow peak), a
+ * lamp on the ceiling (an edge without texture: a wide one), a curtain 3 m away, the table top next to the phone. */
+#define CURVE_FIRST 216
+#define CURVE_STEP 12
+#define CURVE_N 45
+static const short k_chair[CURVE_N] = {
+    188, 188, 187, 188, 189, 217, 238, 301, 476, 758, 988, 1000, 800, 533, 332, 231, 186, 161, 143, 130, 118, 108, 99,
+    93, 88, 83, 78, 74, 71, 68, 64, 62, 59, 57, 54, 52, 51, 49, 47, 45, 44, 43, 41, 40, 39};
+static const short k_lamp[CURVE_N] = {
+    738, 739, 728, 722, 725, 796, 840, 911, 959, 979, 1000, 977, 924, 837, 769, 694, 635, 578, 537, 509, 496, 468, 449,
+    436, 427, 415, 402, 391, 389, 380, 372, 379, 377, 367, 363, 368, 354, 348, 349, 354, 350, 334, 344, 328, 344};
+static const short k_curtain[CURVE_N] = {
+    679, 660, 681, 667, 673, 766, 829, 842, 939, 1000, 957, 995, 944, 838, 820, 691, 646, 587, 540, 507, 459, 432, 405,
+    378, 351, 327, 313, 294, 281, 271, 261, 251, 246, 238, 233, 230, 224, 219, 219, 214, 209, 210, 204, 204, 204};
+static const short k_table[CURVE_N] = {
+    164, 164, 164, 166, 164, 165, 170, 167, 170, 170, 172, 173, 174, 175, 178, 184, 184, 187, 190, 197, 201, 212, 218,
+    237, 262, 291, 340, 415, 535, 650, 731, 871, 947, 931, 987, 1000, 962, 961, 955, 903, 911, 884, 854, 863, 830};
+static const short k_nothing[CURVE_N] = {
+    500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500,
+    500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500};
 
-static void case_af_sweep(void)
-{
+#define FOCUS_REST 325
+
+/* A lens, a scene and frames, as the engine shows them to the AF: a frame that follows a move does not show the lens
+ * at rest, and says something wrong. */
+struct bench {
     struct q20_af af;
     struct q20_ctl ctl;
-    struct q20_stats st;
-    int f, seen_scan = 0;
-    int pos_hist[8] = {0};
+    const short *curve;
+    double light, noise;    /* noise: share of the value, both ways */
+    int lit;
+    int at, moves, frames;  /* the lens; how often it was moved; frames so far */
+    int moved;              /* the last frame moved it */
+    unsigned rnd;
+};
 
-    base_ctl(&ctl);
-    ctl.af_mode = Q20_AF_AUTO;
-    q20_af_init(&af, 0, 0, 744, 284);
-    memset(&st, 0, sizeof(st));
-    ctl.af_trigger = Q20_TRIGGER_START;
-    for (f = 0; f < 80; f++) {
-        /* The frame shows the lens where it was asked to be two frames ago. */
-        st.contrast = contrast_at(pos_hist[(f + 6) % 8], 430);
-        q20_af_frame(&af, &ctl, &st, 10.0f);
-        pos_hist[f % 8] = af.pos;
-        ctl.af_trigger = Q20_TRIGGER_IDLE;
-        if (af.state == Q20_AF_STATE_ACTIVE_SCAN)
-            seen_scan = 1;
-        if (af.state == Q20_AF_STATE_FOCUSED_LOCKED || af.state == Q20_AF_STATE_NOT_FOCUSED_LOCKED)
-            break;
+static void bench_open(struct bench *b, int mode, const short *curve)
+{
+    memset(b, 0, sizeof(*b));
+    base_ctl(&b->ctl);
+    b->ctl.af_mode = (uint8_t)mode;
+    b->curve = curve;
+    b->light = 100.0;
+    q20_af_init(&b->af, 0, 220, 744, 316, FOCUS_REST);
+    b->at = b->af.pos;
+}
+
+static double curve_at(const short *curve, int pos)
+{
+    double k = (double)(pos - CURVE_FIRST) / CURVE_STEP;
+    int i = (int)k;
+
+    i = i < 0 ? 0 : i > CURVE_N - 2 ? CURVE_N - 2 : i;
+    return curve[i] + (curve[i + 1] - curve[i]) * (k - i);
+}
+
+/* One frame with a trigger. Returns the AF state. */
+static int bench_frame(struct bench *b, int trigger)
+{
+    struct q20_af_view v;
+
+    b->rnd = b->rnd * 1103515245u + 12345u;
+    v.contrast = curve_at(b->curve, b->at) * (1.0 + b->noise * ((int)(b->rnd >> 16 & 1023) - 512) / 512.0);
+    v.light = b->light;
+    v.settled = !b->moved;
+    v.steady = 1;
+    v.lit = b->lit;
+    if (b->moved)
+        v.contrast = 5000.0;
+    b->ctl.af_trigger = (uint8_t)trigger;
+    q20_af_frame(&b->af, &b->ctl, &v, 16.0f);
+    b->moved = b->af.pos != b->at;
+    b->moves += b->moved;
+    b->at = b->af.pos;
+    b->frames++;
+    return b->af.state;
+}
+
+/* Frames until the AF is in one of the two states; how many, or -1 after max. */
+static int bench_until(struct bench *b, int one, int other, int max)
+{
+    int f;
+
+    for (f = 1; f <= max; f++) {
+        int st = bench_frame(b, Q20_TRIGGER_IDLE);
+        if (st == one || st == other)
+            return f;
     }
-    CHECK(seen_scan, "ACTIVE_SCAN before the lock (CameraX's tap-to-focus waits for it)");
-    CHECK(af.state == Q20_AF_STATE_FOCUSED_LOCKED, "state %d after %d frames", af.state, f);
-    CHECK(abs(af.pos - 430) <= 40, "lens at %d, sharpest at 430", af.pos);
-    CHECK(f < 70, "sweep took %d frames", f);
-    /* Nothing to focus on: not focused, back to the rest position. */
-    q20_af_init(&af, 0, 0, 744, 284);
-    ctl.af_trigger = Q20_TRIGGER_START;
-    for (f = 0; f < 80; f++) {
-        st.contrast = 5.0;
-        q20_af_frame(&af, &ctl, &st, 10.0f);
-        ctl.af_trigger = Q20_TRIGGER_IDLE;
-        if (af.state == Q20_AF_STATE_NOT_FOCUSED_LOCKED || af.state == Q20_AF_STATE_FOCUSED_LOCKED)
-            break;
+    return -1;
+}
+
+/* A touch: the search from anywhere finds the sharpest place of the window, or says that there is none. */
+static void case_af_search(void)
+{
+    static const struct {
+        const char *name;
+        const short *curve;
+        int lo, hi;
+    } k_scenes[] = {
+        {"chair", k_chair, 336, 350}, {"lamp", k_lamp, 324, 346}, {"curtain", k_curtain, 318, 356},
+        {"table", k_table, 612, 668},
+    };
+    struct bench b;
+    unsigned i;
+    int from, f, most = 0, st;
+
+    for (i = 0; i < sizeof(k_scenes) / sizeof(k_scenes[0]); i++)
+        for (from = 220; from <= 744; from += 31) {
+            bench_open(&b, Q20_AF_AUTO, k_scenes[i].curve);
+            b.noise = 0.01;
+            b.rnd = (unsigned)from;
+            b.af.pos = b.at = from;
+            CHECK(bench_frame(&b, Q20_TRIGGER_IDLE) == Q20_AF_STATE_INACTIVE && b.at == from, "no trigger, no search");
+            st = bench_frame(&b, Q20_TRIGGER_START);
+            CHECK(st == Q20_AF_STATE_ACTIVE_SCAN, "ACTIVE_SCAN before the lock (CameraX's tap-to-focus waits for it): %d", st);
+            f = bench_until(&b, Q20_AF_STATE_FOCUSED_LOCKED, Q20_AF_STATE_NOT_FOCUSED_LOCKED, 100);
+            CHECK(b.af.state == Q20_AF_STATE_FOCUSED_LOCKED && b.at >= k_scenes[i].lo && b.at <= k_scenes[i].hi,
+                  "%s from %d: state %d, lens at %d after %d frames", k_scenes[i].name, from, b.af.state, b.at, f);
+            most = f > most ? f : most;
+            CHECK(bench_frame(&b, Q20_TRIGGER_IDLE) == Q20_AF_STATE_FOCUSED_LOCKED, "stays locked");
+        }
+    CHECK(most <= 56, "the longest search took %d frames", most);
+    /* Nothing to focus on: not focused, and the lens goes where most things are sharp. */
+    bench_open(&b, Q20_AF_AUTO, k_nothing);
+    b.noise = 0.03;
+    bench_frame(&b, Q20_TRIGGER_START);
+    f = bench_until(&b, Q20_AF_STATE_FOCUSED_LOCKED, Q20_AF_STATE_NOT_FOCUSED_LOCKED, 100);
+    CHECK(f > 0 && b.af.state == Q20_AF_STATE_NOT_FOCUSED_LOCKED && b.at == FOCUS_REST, "nothing: state %d, lens at %d",
+          b.af.state, b.at);
+    /* A cancel in the middle. */
+    bench_frame(&b, Q20_TRIGGER_START);
+    bench_frame(&b, Q20_TRIGGER_IDLE);
+    CHECK(q20_af_lens_state(&b.af) == Q20_LENS_MOVING, "the lens moves during a search");
+    CHECK(bench_frame(&b, Q20_TRIGGER_CANCEL) == Q20_AF_STATE_INACTIVE, "cancel");
+    f = b.moves;
+    CHECK(bench_until(&b, Q20_AF_STATE_ACTIVE_SCAN, Q20_AF_STATE_FOCUSED_LOCKED, 20) == -1 && b.moves == f, "and it stays so");
+    /* Every frame says that the lens is still on its way (a driver that lies): the search ends all the same. */
+    bench_frame(&b, Q20_TRIGGER_START);
+    for (f = 0; f < 200 && b.af.search; f++) {
+        struct q20_af_view v = {1.0, 1.0, 0, 1, 0};
+        b.ctl.af_trigger = Q20_TRIGGER_IDLE;
+        q20_af_frame(&b.af, &b.ctl, &v, 16.0f);
     }
-    CHECK(af.state == Q20_AF_STATE_NOT_FOCUSED_LOCKED && af.pos == 284, "flat: state %d pos %d", af.state, af.pos);
-    /* Continuous picture: rests at the hyperfocal position, a trigger scans (passively) and locks. */
-    ctl.af_mode = Q20_AF_CONTINUOUS_PICTURE;
-    q20_af_init(&af, 0, 0, 744, 284);
-    q20_af_frame(&af, &ctl, &st, 10.0f);
-    CHECK(af.state == Q20_AF_STATE_PASSIVE_FOCUSED && af.pos == 284, "continuous rest: %d %d", af.state, af.pos);
-    ctl.af_trigger = Q20_TRIGGER_START;
-    q20_af_frame(&af, &ctl, &st, 10.0f);
-    CHECK(af.state == Q20_AF_STATE_PASSIVE_SCAN, "continuous trigger: %d", af.state);
-    ctl.af_trigger = Q20_TRIGGER_CANCEL;
-    q20_af_frame(&af, &ctl, &st, 10.0f);
-    CHECK(af.state == Q20_AF_STATE_PASSIVE_FOCUSED && af.pos == 284, "cancel: %d %d", af.state, af.pos);
+    CHECK(b.af.state == Q20_AF_STATE_NOT_FOCUSED_LOCKED && f < 200, "a lens that never settles: state %d", b.af.state);
+}
+
+/* The continuous modes: the focus follows the scene by itself. */
+static void case_af_continuous(void)
+{
+    static const int k_modes[2] = {Q20_AF_CONTINUOUS_PICTURE, Q20_AF_CONTINUOUS_VIDEO};
+    struct bench b;
+    int f, i, m, moves, scans;
+
+    for (m = 0; m < 2; m++) {
+        bench_open(&b, k_modes[m], k_chair);
+        b.noise = 0.03;
+        CHECK(bench_frame(&b, Q20_TRIGGER_IDLE) == Q20_AF_STATE_INACTIVE && b.at == FOCUS_REST, "mode %d: starts at rest", m);
+        f = bench_until(&b, Q20_AF_STATE_PASSIVE_SCAN, -1, 20);
+        CHECK(f > 0, "mode %d: looks at the scene by itself (%d)", m, f);
+        f = bench_until(&b, Q20_AF_STATE_PASSIVE_FOCUSED, Q20_AF_STATE_PASSIVE_UNFOCUSED, 40);
+        CHECK(f > 0 && b.af.state == Q20_AF_STATE_PASSIVE_FOCUSED && abs(b.at - 343) <= 8, "mode %d: state %d at %d after %d",
+              m, b.af.state, b.at, f);
+        /* Nothing changes: the lens is left alone, through the noise of the pictures and small changes of the light. */
+        moves = b.moves;
+        for (f = 0; f < 900; f++) {
+            b.light = 100.0 * (1.0 + 0.1 * ((f / 40) & 1));
+            bench_frame(&b, Q20_TRIGGER_IDLE);
+        }
+        CHECK(b.moves == moves && b.af.state == Q20_AF_STATE_PASSIVE_FOCUSED, "mode %d: %d moves in a still scene", m,
+              b.moves - moves);
+        /* Somebody passes by. */
+        b.curve = k_table;
+        b.light = 60.0;
+        for (f = 0; f < 5; f++)
+            bench_frame(&b, Q20_TRIGGER_IDLE);
+        b.curve = k_chair;
+        b.light = 100.0;
+        CHECK(b.moves == moves || m == 0, "mode %d: %d moves", m, b.moves - moves);
+        bench_until(&b, Q20_AF_STATE_PASSIVE_FOCUSED, -1, 60);
+        for (f = 0; f < 60; f++)
+            bench_frame(&b, Q20_TRIGGER_IDLE);
+        CHECK(abs(b.at - 343) <= 8, "mode %d: back at the chair: %d", m, b.at);
+        /* Another scene: close things, then far ones again. */
+        for (i = 0; i < 2; i++) {
+            b.curve = i ? k_curtain : k_table;
+            b.light = i ? 100.0 : 40.0;
+            f = bench_until(&b, Q20_AF_STATE_PASSIVE_SCAN, -1, 40);
+            CHECK(f > 0, "mode %d, scene %d: noticed after %d", m, i, f);
+            f = bench_until(&b, Q20_AF_STATE_PASSIVE_FOCUSED, Q20_AF_STATE_PASSIVE_UNFOCUSED, 80);
+            CHECK(f > 0 && b.af.state == Q20_AF_STATE_PASSIVE_FOCUSED &&
+                      (i ? b.at >= 312 && b.at <= 360 : b.at >= 606 && b.at <= 672),
+                  "mode %d, scene %d: state %d at %d after %d", m, i, b.af.state, b.at, f);
+        }
+        /* A scene that never comes to rest is not chased, only looked at now and then. */
+        scans = 0;
+        for (f = 0; f < 300; f++) {
+            int was = b.af.state;
+            b.curve = f & 1 ? k_table : k_chair;
+            b.light = f & 1 ? 40.0 : 100.0;
+            bench_frame(&b, Q20_TRIGGER_IDLE);
+            scans += b.af.state == Q20_AF_STATE_PASSIVE_SCAN && was != b.af.state;
+        }
+        CHECK(scans <= 6, "mode %d: %d searches in 300 restless frames", m, scans);
+        /* Nothing to focus on. */
+        b.curve = k_nothing;
+        b.light = 10.0;
+        for (f = 0; f < 200; f++)
+            bench_frame(&b, Q20_TRIGGER_IDLE);
+        CHECK(b.af.state == Q20_AF_STATE_PASSIVE_UNFOCUSED && b.at == FOCUS_REST, "mode %d: nothing: state %d at %d", m,
+              b.af.state, b.at);
+        moves = b.moves;
+        for (f = 0; f < 300; f++)
+            bench_frame(&b, Q20_TRIGGER_IDLE);
+        CHECK(b.moves == moves, "mode %d: %d moves with nothing to focus on", m, b.moves - moves);
+        /* The LED goes on where there was nothing to see: worth a look; in a scene in focus it is not. */
+        b.lit = 1;
+        b.curve = k_chair;
+        f = bench_until(&b, Q20_AF_STATE_PASSIVE_SCAN, -1, 40);
+        CHECK(f > 0, "mode %d: a look with the LED on", m);
+        bench_until(&b, Q20_AF_STATE_PASSIVE_FOCUSED, -1, 60);
+        for (f = 0; f < 20; f++)
+            bench_frame(&b, Q20_TRIGGER_IDLE);
+        moves = b.moves;
+        b.lit = 0;
+        b.light = 3.0;
+        for (f = 0; f < 60; f++)
+            bench_frame(&b, Q20_TRIGGER_IDLE);
+        CHECK(b.moves == moves && b.af.state == Q20_AF_STATE_PASSIVE_FOCUSED, "mode %d: the LED goes off: %d moves", m,
+              b.moves - moves);
+    }
+    /* The picture stays much softer than what the search had seen (the hand moved): once more, but not for ever. */
+    bench_open(&b, Q20_AF_CONTINUOUS_PICTURE, k_chair);
+    bench_until(&b, Q20_AF_STATE_PASSIVE_SCAN, -1, 20);
+    scans = 1;
+    for (f = 0; f < 400; f++) {
+        static short soft[CURVE_N];
+        int was = b.af.state;
+        for (i = 0; i < CURVE_N; i++)
+            soft[i] = (short)(k_chair[i] / 4);
+        b.curve = b.af.search ? k_chair : soft;
+        bench_frame(&b, Q20_TRIGGER_IDLE);
+        scans += b.af.state == Q20_AF_STATE_PASSIVE_SCAN && was != b.af.state;
+    }
+    CHECK(scans == 3, "%d searches for a picture that stays soft", scans);
+}
+
+/* Triggers in the continuous modes (Android's table of the AF states). */
+static void case_af_triggers(void)
+{
+    struct bench b;
+    int f, moves, st;
+
+    /* In focus: locks at once, without moving; a cancel gives the lens back and nothing is searched again. */
+    bench_open(&b, Q20_AF_CONTINUOUS_PICTURE, k_chair);
+    bench_until(&b, Q20_AF_STATE_PASSIVE_FOCUSED, -1, 60);
+    for (f = 0; f < 10; f++)
+        bench_frame(&b, Q20_TRIGGER_IDLE);
+    moves = b.moves;
+    CHECK(bench_frame(&b, Q20_TRIGGER_START) == Q20_AF_STATE_FOCUSED_LOCKED, "in focus: %d", b.af.state);
+    b.curve = k_table;
+    for (f = 0; f < 60; f++)
+        bench_frame(&b, Q20_TRIGGER_IDLE);
+    CHECK(b.af.state == Q20_AF_STATE_FOCUSED_LOCKED && b.moves == moves, "locked, whatever the scene does");
+    b.curve = k_chair;
+    CHECK(bench_frame(&b, Q20_TRIGGER_CANCEL) == Q20_AF_STATE_INACTIVE, "cancel: %d", b.af.state);
+    CHECK(bench_frame(&b, Q20_TRIGGER_IDLE) == Q20_AF_STATE_PASSIVE_FOCUSED, "the scene is still in focus: %d", b.af.state);
+    for (f = 0; f < 60; f++)
+        bench_frame(&b, Q20_TRIGGER_IDLE);
+    CHECK(b.moves == moves, "%d moves after the cancel", b.moves - moves);
+    /* During a search: the lock waits for its end. */
+    b.curve = k_table;
+    b.light = 30.0;
+    bench_until(&b, Q20_AF_STATE_PASSIVE_SCAN, -1, 40);
+    CHECK(bench_frame(&b, Q20_TRIGGER_START) == Q20_AF_STATE_PASSIVE_SCAN, "in a search: %d", b.af.state);
+    f = bench_until(&b, Q20_AF_STATE_FOCUSED_LOCKED, Q20_AF_STATE_NOT_FOCUSED_LOCKED, 80);
+    CHECK(f > 0 && b.af.state == Q20_AF_STATE_FOCUSED_LOCKED && b.at > 600, "then locked: %d at %d", b.af.state, b.at);
+    bench_frame(&b, Q20_TRIGGER_CANCEL);
+    /* Another scene, and the search has not begun: it begins with the trigger. */
+    b.curve = k_chair;
+    b.light = 100.0;
+    for (f = 0; f < 60 && !b.af.stale; f++)
+        bench_frame(&b, Q20_TRIGGER_IDLE);
+    CHECK(!b.af.search && b.af.stale, "the scene is lost");
+    st = bench_frame(&b, Q20_TRIGGER_START);
+    CHECK(st == Q20_AF_STATE_PASSIVE_SCAN && b.af.search, "a trigger does not wait for calm: %d", st);
+    bench_until(&b, Q20_AF_STATE_FOCUSED_LOCKED, Q20_AF_STATE_NOT_FOCUSED_LOCKED, 80);
+    CHECK(b.af.state == Q20_AF_STATE_FOCUSED_LOCKED && abs(b.at - 343) <= 8, "and locks: %d at %d", b.af.state, b.at);
+    /* Before any scene is known. */
+    bench_open(&b, Q20_AF_CONTINUOUS_PICTURE, k_chair);
+    CHECK(bench_frame(&b, Q20_TRIGGER_START) == Q20_AF_STATE_PASSIVE_SCAN, "a trigger on the first frame: %d", b.af.state);
+    bench_until(&b, Q20_AF_STATE_FOCUSED_LOCKED, Q20_AF_STATE_NOT_FOCUSED_LOCKED, 80);
+    CHECK(b.af.state == Q20_AF_STATE_FOCUSED_LOCKED, "locks: %d", b.af.state);
+    /* Nothing in focus: locks as such, at once. */
+    bench_open(&b, Q20_AF_CONTINUOUS_PICTURE, k_nothing);
+    bench_until(&b, Q20_AF_STATE_PASSIVE_UNFOCUSED, -1, 100);
+    CHECK(bench_frame(&b, Q20_TRIGGER_START) == Q20_AF_STATE_NOT_FOCUSED_LOCKED, "nothing in focus: %d", b.af.state);
+    /* A film: a trigger during a search locks where the best place was so far. */
+    bench_open(&b, Q20_AF_CONTINUOUS_VIDEO, k_table);
+    bench_until(&b, Q20_AF_STATE_PASSIVE_SCAN, -1, 40);
+    for (f = 0; f < 12; f++)
+        bench_frame(&b, Q20_TRIGGER_IDLE);
+    CHECK(bench_frame(&b, Q20_TRIGGER_START) == Q20_AF_STATE_NOT_FOCUSED_LOCKED, "a film: %d", b.af.state);
+    moves = b.moves;
+    for (f = 0; f < 60; f++)
+        bench_frame(&b, Q20_TRIGGER_IDLE);
+    CHECK(b.moves == moves && b.af.state == Q20_AF_STATE_NOT_FOCUSED_LOCKED, "stays: %d moves", b.moves - moves);
+    bench_frame(&b, Q20_TRIGGER_CANCEL);
+    f = bench_until(&b, Q20_AF_STATE_PASSIVE_FOCUSED, -1, 100);
+    CHECK(f > 0 && b.at > 600, "and goes on after the cancel: %d at %d", b.af.state, b.at);
+    /* A picture that is about to be taken: hurries a search that is due, leaves everything else alone. */
+    bench_open(&b, Q20_AF_CONTINUOUS_PICTURE, k_chair);
+    bench_frame(&b, Q20_TRIGGER_IDLE);
+    CHECK(q20_af_hurry(&b.af) && b.af.state == Q20_AF_STATE_PASSIVE_SCAN, "a search that is due starts");
+    bench_until(&b, Q20_AF_STATE_PASSIVE_FOCUSED, -1, 60);
+    for (f = 0; f < 10; f++)
+        bench_frame(&b, Q20_TRIGGER_IDLE);
+    CHECK(!q20_af_hurry(&b.af), "in focus: no search");
+    bench_open(&b, Q20_AF_AUTO, k_chair);
+    bench_frame(&b, Q20_TRIGGER_IDLE);
+    CHECK(!q20_af_hurry(&b.af), "AUTO: only a trigger searches");
+}
+
+/* The distances of AF OFF and of the results; a lens without focus. */
+static void case_af_distances(void)
+{
+    struct bench b;
+    struct q20_af af;
+    struct q20_af_view v = {100.0, 1.0, 1, 1, 0};
+
+    bench_open(&b, Q20_AF_OFF, k_chair);
+    b.ctl.focus_diopters = 0.0f;
+    CHECK(bench_frame(&b, Q20_TRIGGER_IDLE) == Q20_AF_STATE_INACTIVE && b.at == 316, "infinity: %d", b.at);
+    CHECK(q20_af_diopters(&b.af, 16.0f) == 0.0f, "reported: %.2f", q20_af_diopters(&b.af, 16.0f));
+    CHECK(q20_af_lens_state(&b.af) == Q20_LENS_STATIONARY, "the lens rests");
+    bench_frame(&b, Q20_TRIGGER_IDLE);
+    CHECK(q20_af_lens_state(&b.af) == Q20_LENS_MOVING, "and moves with the frame after");
+    b.ctl.focus_diopters = 16.0f;
+    bench_frame(&b, Q20_TRIGGER_START);
+    CHECK(b.at == 744 && fabsf(q20_af_diopters(&b.af, 16.0f) - 16.0f) < 0.01f, "the nearest: %d", b.at);
+    b.ctl.focus_diopters = 8.0f;
+    bench_frame(&b, Q20_TRIGGER_IDLE);
+    CHECK(b.at == 530 && fabsf(q20_af_diopters(&b.af, 16.0f) - 8.0f) < 0.05f, "half way: %d", b.at);
+    b.ctl.mode = Q20_MODE_OFF;
+    b.ctl.af_mode = Q20_AF_CONTINUOUS_PICTURE;
+    b.ctl.focus_diopters = 100.0f;
+    bench_frame(&b, Q20_TRIGGER_IDLE);
+    CHECK(b.at == 744, "control mode OFF, more than there is: %d", b.at);
+    /* Codes a driver does not have. */
+    q20_af_init(&af, 0, 220, 300, 316, FOCUS_REST);
+    CHECK(af.far == 300 && af.pos == 300, "clamped: %d %d", af.far, af.pos);
     /* Fixed focus: always inactive. */
-    q20_af_init(&af, 1, 0, 0, 0);
-    q20_af_frame(&af, &ctl, &st, 0.0f);
-    CHECK(af.state == Q20_AF_STATE_INACTIVE && q20_af_lens_state(&af) == Q20_LENS_STATIONARY, "fixed");
+    q20_af_init(&af, 1, 0, 0, 0, 0);
+    b.ctl.mode = Q20_MODE_AUTO;
+    b.ctl.af_trigger = Q20_TRIGGER_START;
+    q20_af_frame(&af, &b.ctl, &v, 0.0f);
+    CHECK(af.state == Q20_AF_STATE_INACTIVE && q20_af_lens_state(&af) == Q20_LENS_STATIONARY && !q20_af_hurry(&af) &&
+              q20_af_diopters(&af, 0.0f) == 0.0f, "fixed");
 }
 
 /* ------------------------------------------------------------------ nodes and sizes */
@@ -611,35 +1017,71 @@ static void case_nodes_and_sizes(void)
     struct fake_cam *rear, *front;
     struct q20_node_info n;
     struct q20_stream_cfg s;
-    int p, st;
+    struct q20_field q, w;
+    struct q20_camera_cfg cfg;
+    int k;
 
     fake_reset(1, 1, &rear, &front);
     CHECK(q20_v4l2_find(&fake_sys, Q20_CARD_REAR, &n) == 0, "rear found");
-    CHECK(!strcmp(n.path, "/dev/video0") && n.n_modes == 3 && n.order == Q20_BAYER_GRBG &&
+    CHECK(!strcmp(n.path, "/dev/video0") && n.n_modes == 4 && n.order == Q20_BAYER_GRBG &&
               n.packing == Q20_RAW10_QCOM, "rear: %s %d modes order %d packing %d", n.path, n.n_modes, n.order,
           n.packing);
     CHECK(n.exposure.present && n.gain.present && n.focus.present && n.focus.max == 744 && n.focus.def == 284,
           "rear controls");
     CHECK(n.modes[0].frame_ns > 16000000 && n.modes[0].frame_ns < 17000000, "rear preview interval %lld",
           (long long)n.modes[0].frame_ns);
-    CHECK(q20_engine_pick_modes(&n, &p, &st) == 0 && p == 0 && st == 2, "rear modes %d %d", p, st);
-    CHECK(q20_streams_build(&n, p, st, &s) == 0, "rear sizes");
-    CHECK(s.active_w == 3280 && s.active_h == 1852, "active %dx%d", s.active_w, s.active_h);
-    CHECK(q20_streams_has_jpeg(&s, 3280, 1852) && q20_streams_has_jpeg(&s, 2464, 1848) &&
-              q20_streams_has_jpeg(&s, 640, 480), "rear JPEG sizes");
+    CHECK(q20_engine_pick_modes(&n, &q, &w) == 0 && q.preview_mode == 0 && q.still_mode == 2 && q.x == 0 &&
+              q.y == 306 && q.w == 3280 && q.h == 1852, "rear, quick: modes %d %d, %dx%d at %d", q.preview_mode,
+          q.still_mode, q.w, q.h, q.y);
+    CHECK(w.preview_mode == 3 && w.still_mode == 1 && w.x == 0 && w.y == 0 && w.w == 3280 && w.h == 2464,
+          "rear, whole: modes %d %d, %dx%d", w.preview_mode, w.still_mode, w.w, w.h);
+    cfg.quick = q;
+    cfg.whole = w;
+    CHECK(!q20_engine_needs_whole(&cfg, 1280, 720) && !q20_engine_needs_whole(&cfg, 3280, 1852) &&
+              !q20_engine_needs_whole(&cfg, 640, 360) && q20_engine_needs_whole(&cfg, 960, 720) &&
+              q20_engine_needs_whole(&cfg, 720, 480) && q20_engine_needs_whole(&cfg, 3280, 2464), "which field");
+    CHECK(q20_streams_build(&n, &q, &w, &s) == 0, "rear sizes");
+    CHECK(s.active_w == 3280 && s.active_h == 2464, "active %dx%d", s.active_w, s.active_h);
+    CHECK(s.jpeg[0].w == 3280 && s.jpeg[0].h == 2464 && s.jpeg[1].w == 3280 && s.jpeg[1].h == 1852 &&
+              q20_streams_has_jpeg(&s, 2048, 1536) && q20_streams_has_jpeg(&s, 640, 480), "rear JPEG sizes");
+    CHECK(q20_streams_has_jpeg(&s, 2464, 2464) && q20_streams_has_jpeg(&s, 1848, 2464) &&
+              q20_streams_has_proc(&s, 720, 720) && q20_streams_has_proc(&s, 540, 720), "square and upright pictures");
+    for (k = 0; k < s.n_jpeg; k++)
+        CHECK(s.jpeg[k].h != 2460 && s.jpeg[k].h != 1845, "%dx%d is hardly a size of its own", s.jpeg[k].w, s.jpeg[k].h);
     CHECK(q20_streams_has_proc(&s, 1280, 720) && q20_streams_has_proc(&s, 640, 480) &&
               q20_streams_has_proc(&s, 320, 240) && q20_streams_has_proc(&s, 720, 480) &&
               !q20_streams_has_proc(&s, 1920, 1080), "rear processed sizes");
     CHECK(s.proc_min_ns <= 33370000, "an output at 30 fps (the old camera API needs one): %lld",
           (long long)s.proc_min_ns);
-    CHECK(s.jpeg_max_bytes > 3280 * 1852 / 2, "JPEG buffer %d", s.jpeg_max_bytes);
+    CHECK(s.jpeg_max_bytes > 3280 * 2464 / 2, "JPEG buffer %d", s.jpeg_max_bytes);
+    /* No less than the phone took (measured on 2026-12-25), and not far above. */
+    CHECK(s.jpeg_min_ns[0] >= 1410000000LL && s.jpeg_min_ns[0] <= 1500000000LL && s.jpeg_min_ns[1] >= 1180000000LL &&
+              s.jpeg_min_ns[1] <= 1300000000LL, "photo times %lld %lld", (long long)s.jpeg_min_ns[0],
+          (long long)s.jpeg_min_ns[1]);
+    for (k = 0; k < s.n_jpeg; k++)
+        CHECK(s.jpeg_stall_ns[k] == s.jpeg_min_ns[k] && (k == 0 || s.jpeg_min_ns[k] <= s.jpeg_min_ns[k - 1]),
+              "photo time of %dx%d", s.jpeg[k].w, s.jpeg[k].h);
+
+    /* A kernel before patch 0160 cannot preview the whole field: photos stay 16:9 or a part of that. */
+    rear->nmodes = 3;
+    CHECK(q20_v4l2_find(&fake_sys, Q20_CARD_REAR, &n) == 0 && n.n_modes == 3 && q20_engine_pick_modes(&n, &q, &w) == 0,
+          "rear with three modes");
+    CHECK(q.preview_mode == 0 && q.still_mode == 2 && q.y == 0 && !memcmp(&q, &w, sizeof(q)), "one pair: %d %d",
+          w.preview_mode, w.still_mode);
+    CHECK(q20_streams_build(&n, &q, &w, &s) == 0 && s.active_w == 3280 && s.active_h == 1852 &&
+              q20_streams_has_jpeg(&s, 3280, 1852) && q20_streams_has_jpeg(&s, 2464, 1848) &&
+              !q20_streams_has_jpeg(&s, 3280, 2464) && s.proc_min_ns == 33333333, "its sizes");
 
     CHECK(q20_v4l2_find(&fake_sys, Q20_CARD_FRONT, &n) == 0, "front found");
     CHECK(!n.focus.present && n.gain.min == 368, "front controls");
     CHECK(n.order == Q20_BAYER_GRBG && n.packing == Q20_RAW10_QCOM, "front: 'Qg10' is QCOM-packed GRBG");
-    CHECK(q20_engine_pick_modes(&n, &p, &st) == 0 && p == 0 && st == 0, "front modes");
-    CHECK(q20_streams_build(&n, p, st, &s) == 0 && q20_streams_has_jpeg(&s, 1612, 1208) &&
-              q20_streams_has_jpeg(&s, 1600, 1200) && q20_streams_has_jpeg(&s, 1600, 900), "front JPEG sizes");
+    CHECK(q20_engine_pick_modes(&n, &q, &w) == 0 && q.preview_mode == 0 && q.still_mode == 0 &&
+              !memcmp(&q, &w, sizeof(q)), "front modes");
+    CHECK(q20_streams_build(&n, &q, &w, &s) == 0 && q20_streams_has_jpeg(&s, 1612, 1208) &&
+              q20_streams_has_jpeg(&s, 1600, 1200) && q20_streams_has_jpeg(&s, 1600, 900) &&
+              q20_streams_has_jpeg(&s, 1208, 1208) && q20_streams_has_jpeg(&s, 904, 1208), "front JPEG sizes");
+    CHECK(s.jpeg_min_ns[0] >= 360000000LL && s.jpeg_min_ns[0] <= 500000000LL, "front photo time %lld",
+          (long long)s.jpeg_min_ns[0]);
 
     fake_reset(0, 1, &rear, &front);
     CHECK(q20_v4l2_find(&fake_sys, Q20_CARD_REAR, &n) == -ENOENT, "no rear node: -ENOENT");
@@ -647,6 +1089,9 @@ static void case_nodes_and_sizes(void)
 }
 
 /* ------------------------------------------------------------------ engine */
+
+extern int q20_stub_quality;     /* jpeg_stub.c */
+extern uint8_t q20_stub_pic[240][320];
 
 struct treq {
     struct q20_req r;
@@ -664,12 +1109,16 @@ struct trec {
     int status[256][Q20_MAX_OUTPUTS];
     int jpeg_size[256];
     int nonzero[256];
+    int locked_most;             /* outputs locked at the same time, at most */
     uint8_t bars[8][3];          /* centres of the 8 colour bars of the last 640x360 RGBA output */
+    uint8_t pic[240][320];       /* the last RGBA output's green at 320x240 points */
     uint32_t frame[256];
     int shutter_seen[256];
 };
 
 static struct trec g_rec;
+
+static int g_locked;
 
 static int t_lock(void *ctx, struct q20_req *r, int i, struct q20_image *img, uint8_t **blob, size_t *cap)
 {
@@ -677,6 +1126,8 @@ static int t_lock(void *ctx, struct q20_req *r, int i, struct q20_image *img, ui
     struct q20_out *o = &r->out[i];
 
     (void)ctx;
+    if (++g_locked > g_rec.locked_most)
+        g_rec.locked_most = g_locked;
     if (o->kind == Q20_OUT_JPEG) {
         q->mem[i] = calloc(1, 1 << 20);
         *blob = q->mem[i];
@@ -707,6 +1158,7 @@ static void t_unlock(void *ctx, struct q20_req *r, int i)
     (void)ctx;
     (void)r;
     (void)i;
+    g_locked--;
 }
 
 static void t_shutter(void *ctx, struct q20_req *r, int64_t ts)
@@ -753,6 +1205,12 @@ static void t_done(void *ctx, struct q20_req *r, const struct q20_res *res)
                     int b;
                     for (b = 0; b < 8; b++)
                         memcpy(g_rec.bars[b], q->mem[i] + ((size_t)180 * 640 + (size_t)(b * 80 + 40)) * 4, 3);
+                }
+                if (q->kind[i] == Q20_IMG_RGBA) {
+                    int x, y, w = r->out[i].width, h = r->out[i].height;
+                    for (y = 0; y < 240; y++)
+                        for (x = 0; x < 320; x++)
+                            g_rec.pic[y][x] = q->mem[i][((size_t)((2 * y + 1) * h / 480) * w + (2 * x + 1) * w / 640) * 4 + 1];
                 }
                 for (k = 0; k < n; k += 97)
                     if (q->mem[i][k]) {
@@ -803,15 +1261,18 @@ static struct q20_engine *open_engine(const char *card, int flash)
     cfg.sys = &fake_sys;
     if (q20_v4l2_find(&fake_sys, card, &cfg.node) < 0)
         return NULL;
-    q20_engine_pick_modes(&cfg.node, &cfg.preview_mode, &cfg.still_mode);
-    cfg.active_w = cfg.node.modes[cfg.still_mode].width;
-    cfg.active_h = cfg.node.modes[cfg.still_mode].height;
+    q20_engine_pick_modes(&cfg.node, &cfg.quick, &cfg.whole);
+    cfg.active_w = cfg.whole.w;
+    cfg.active_h = cfg.whole.h;
     cfg.black = strcmp(card, Q20_CARD_REAR) ? 42 : 64;
     cfg.white = 1023;
     cfg.has_flash = flash;
     cfg.fixed_focus = !cfg.node.focus.present;
-    cfg.min_focus_diopters = cfg.fixed_focus ? 0.0f : 10.0f;
-    cfg.hyperfocal = cfg.node.focus.def;
+    cfg.min_focus_diopters = cfg.fixed_focus ? 0.0f : 16.0f;
+    cfg.focus_min = 220;
+    cfg.focus_max = cfg.node.focus.max;
+    cfg.focus_far = 316;
+    cfg.hyperfocal = FOCUS_REST;
     cfg.fnumber = 2.2f;
     cfg.focal_mm = 3.5f;
     cfg.make = "BlackBerry";
@@ -819,6 +1280,7 @@ static struct q20_engine *open_engine(const char *card, int flash)
     cfg.latency = 2;
     cfg.dgain_max = 2.0f;
     cfg.saturation = 1.25f;
+    cfg.mains_hz = 50;
     memset(&ops, 0, sizeof(ops));
     ops.lock = t_lock;
     ops.unlock = t_unlock;
@@ -903,13 +1365,97 @@ static void case_engine_preview(void)
     CHECK(g_rec.res[44].mode == 0, "preview from the binned mode");
     CHECK(g_rec.res[44].ae_state == Q20_AE_STATE_CONVERGED, "AE state after 45 frames: %d", g_rec.res[44].ae_state);
     CHECK(g_rec.res[44].awb_state == Q20_AWB_STATE_CONVERGED, "AWB state: %d", g_rec.res[44].awb_state);
-    CHECK(g_rec.res[44].af_state == Q20_AF_STATE_PASSIVE_FOCUSED, "AF state: %d", g_rec.res[44].af_state);
+    CHECK(g_rec.res[0].af_state == Q20_AF_STATE_INACTIVE && g_rec.res[44].af_state == Q20_AF_STATE_PASSIVE_FOCUSED,
+          "AF state: %d, then %d", g_rec.res[0].af_state, g_rec.res[44].af_state);
     CHECK(g_rec.res[44].flash_state == Q20_FLASH_STATE_UNAVAILABLE, "no flash unit: %d", g_rec.res[44].flash_state);
     CHECK(g_rec.res[44].exposure_ns > 0 && g_rec.res[44].iso >= 100, "exposure %lld iso %d",
           (long long)g_rec.res[44].exposure_ns, g_rec.res[44].iso);
-    CHECK(rear->focus == 284, "lens at the driver's default (hyperfocal) for preview: %d", rear->focus);
+    CHECK(abs(rear->focus - 400) <= 10, "lens at %d, the scene is sharp at 400", rear->focus);
     q20_engine_free(eng);
     CHECK(!rear->streaming, "stream stopped at close");
+}
+
+/* The dark: the frames grow with the exposure where the driver can, inside the request's frame-rate range. */
+static void engine_in_the_dark(int no_stretch, int fps_min, int *exp_us, int *gap_ms, struct q20_res *last)
+{
+    struct fake_cam *rear;
+    struct q20_engine *eng;
+    uint32_t f;
+
+    memset(last, 0, sizeof(*last));
+    fake_reset(1, 0, &rear, NULL);
+    rear->light = 0.002f;
+    rear->no_stretch = no_stretch;
+    eng = open_engine(Q20_CARD_REAR, 0);
+    if (eng == NULL)
+        return;
+    for (f = 0; f < 60; f++) {
+        struct treq *q = new_req(f, 640, 360, 0, 0, 0, 0);
+        q->r.ctl.fps_min = fps_min;
+        q20_engine_submit(eng, &q->r);
+    }
+    wait_done(60, 15);
+    CHECK(g_rec.done == 60 && g_rec.order_bad == 0, "done %d, order %d", g_rec.done, g_rec.order_bad);
+    CHECK(g_rec.res[59].ae_state == Q20_AE_STATE_CONVERGED, "AE state %d", g_rec.res[59].ae_state);
+    *exp_us = rear->exp_us_max;
+    *last = g_rec.res[59];
+    *gap_ms = (int)((g_rec.res[59].timestamp_ns - g_rec.res[49].timestamp_ns) / 10000000);
+    q20_engine_free(eng);
+}
+
+static void case_engine_dark(void)
+{
+    struct q20_res r;
+    int us = 0, gap = 0;
+
+    engine_in_the_dark(0, 15, &us, &gap, &r);
+    CHECK(us == 60000 && r.exposure_ns == 60000000, "15 to 30 frames per second: exposure %d us, result %lld ns", us,
+          (long long)r.exposure_ns);
+    CHECK(r.frame_ns > 60000000 && r.frame_ns < 66700000, "frame duration %lld ns", (long long)r.frame_ns);
+    CHECK(gap >= 58 && gap <= 70, "frames every %d ms", gap);
+    engine_in_the_dark(0, 30, &us, &gap, &r);
+    CHECK(us == 30000 && r.exposure_ns == 30000000, "fixed 30: exposure %d us, result %lld ns", us,
+          (long long)r.exposure_ns);
+    CHECK(gap >= 29 && gap <= 37, "fixed 30: frames every %d ms", gap);
+    engine_in_the_dark(1, 15, &us, &gap, &r);
+    CHECK(us <= 16588 && r.exposure_ns == 10000000 && r.frame_ns == 16651000,
+          "driver without longer frames: exposure %d us, result %lld ns, frame %lld ns", us, (long long)r.exposure_ns,
+          (long long)r.frame_ns);
+    CHECK(gap >= 30 && gap <= 37, "driver without longer frames: every %d ms", gap);
+}
+
+/* Nothing changes in front of the camera: nothing is written to the sensor either (every write is I2C time on the
+ * capture thread). The driver keeps whole lines, so what it kept is never quite what was asked for. */
+static void case_engine_steady(void)
+{
+    static const float light[] = {0.002f, 0.05f, 1.0f};
+    size_t i;
+
+    for (i = 0; i < sizeof(light) / sizeof(light[0]); i++) {
+        struct fake_cam *rear;
+        struct q20_engine *eng;
+        uint32_t f;
+        int before;
+
+        fake_reset(1, 0, &rear, NULL);
+        rear->light = light[i];
+        rear->line_ns = 17931;
+        eng = open_engine(Q20_CARD_REAR, 0);
+        if (eng == NULL)
+            return;
+        for (f = 0; f < 45; f++)
+            q20_engine_submit(eng, &new_req(f, 640, 360, 0, 0, 0, 0)->r);
+        wait_done(45, 15);
+        before = rear->s_ctrls;
+        for (; f < 60; f++)
+            q20_engine_submit(eng, &new_req(f, 640, 360, 0, 0, 0, 0)->r);
+        wait_done(60, 15);
+        CHECK(g_rec.done == 60 && g_rec.res[59].ae_state == Q20_AE_STATE_CONVERGED, "light %.3f: done %d, AE state %d",
+              light[i], g_rec.done, g_rec.res[59].ae_state);
+        CHECK(rear->s_ctrls == before, "light %.3f: %d controls written over 15 still frames", light[i],
+              rear->s_ctrls - before);
+        q20_engine_free(eng);
+    }
 }
 
 static void case_engine_still(void)
@@ -945,6 +1491,117 @@ static void case_engine_still(void)
     q20_engine_free(eng);
 }
 
+/* Upper and lower edge of the scene's white patch in a picture of 320x240 points, along the column at u: parts of its
+ * height; an edge outside the picture is 0 or 1. */
+static void white_patch(uint8_t pic[240][320], float u, float *top, float *bottom)
+{
+    int x = (int)(u * 320.0f), y, best = 0, half;
+
+    for (y = 0; y < 240; y++)
+        best = pic[y][x] > best ? pic[y][x] : best;
+    half = best * 3 / 4; /* the ground around it is a fifth as bright, and the tone curve lifts that */
+    for (y = 0; y < 240 && pic[y][x] < half; y++)
+        ;
+    *top = y / 240.0f;
+    for (; y < 240 && pic[y][x] >= half; y++)
+        ;
+    *bottom = y / 240.0f;
+}
+
+/*
+ * The two pairs of modes. With 4:3 outputs they show all the sensor sees, with 16:9 ones its middle rows, and in each
+ * of them the photo has the frame of the preview, at any zoom. The scene's white patch is 0.10 to 0.40 of the quick
+ * mode's height down, which are rows 491 to 1047 of 2464.
+ */
+static void case_engine_fields(void)
+{
+    static const struct {
+        int whole, pw, ph, jw, jh, preview_mode, still_mode;
+        struct q20_rect crop;
+        float u, top, bottom;
+    } k[] = {
+        {1, 640, 480, 3280, 2464, 3, 1, {0, 0, 0, 0}, 0.56f, 0.199f, 0.425f},
+        {0, 640, 360, 3280, 1852, 0, 2, {0, 0, 0, 0}, 0.56f, 0.099f, 0.400f},
+        {0, 640, 360, 1280, 720, 0, 2, {0, 0, 3280, 2464}, 0.56f, 0.099f, 0.400f},
+        {1, 640, 360, 1280, 720, 3, 1, {0, 0, 3280, 2464}, 0.56f, 0.099f, 0.400f},
+        /* 2x zoom: rows 617 to 1847 of 4:3, 771 to 1693 of 16:9 */
+        {1, 640, 480, 2048, 1536, 3, 1, {820, 616, 1640, 1232}, 0.62f, 0.0f, 0.350f},
+        {0, 640, 360, 1920, 1080, 0, 2, {820, 616, 1640, 1232}, 0.62f, 0.0f, 0.299f},
+    };
+    struct fake_cam *rear;
+    struct q20_engine *eng;
+    struct treq *q;
+    uint32_t f = 0;
+    unsigned c;
+    int i;
+
+    fake_reset(1, 0, &rear, NULL);
+    rear->light = 0.6f;
+    eng = open_engine(Q20_CARD_REAR, 0);
+    if (eng == NULL)
+        return;
+    for (c = 0; c < sizeof(k) / sizeof(k[0]); c++) {
+        float pt, pb, jt, jb;
+        q20_engine_set_field(eng, k[c].whole);
+        for (i = 0; i < 12; i++) {
+            q = new_req(f++, k[c].pw, k[c].ph, 0, 0, i == 10 ? k[c].jw : 0, k[c].jh);
+            q->r.crop = k[c].crop;
+            q20_engine_submit(eng, &q->r);
+        }
+        wait_done((int)f, 15);
+        white_patch(g_rec.pic, k[c].u, &pt, &pb);
+        white_patch(q20_stub_pic, k[c].u, &jt, &jb);
+        CHECK(g_rec.res[f - 3].mode == k[c].preview_mode && g_rec.res[f - 2].mode == k[c].still_mode &&
+                  g_rec.res[f - 1].mode == k[c].preview_mode, "%u: modes %d %d %d", c, g_rec.res[f - 3].mode,
+              g_rec.res[f - 2].mode, g_rec.res[f - 1].mode);
+        CHECK(g_rec.jpeg_size[f - 2] > 0 && g_rec.status[f - 2][0] == 0 && g_rec.status[f - 2][1] == 0, "%u: the photo", c);
+        CHECK(fabsf(pt - k[c].top) < 0.009f && fabsf(pb - k[c].bottom) < 0.009f, "%u: preview %.3f to %.3f, not %.3f to %.3f",
+              c, pt, pb, k[c].top, k[c].bottom);
+        CHECK(fabsf(jt - pt) < 0.009f && fabsf(jb - pb) < 0.009f, "%u: photo %.3f to %.3f, preview %.3f to %.3f", c, jt, jb,
+              pt, pb);
+        CHECK(g_rec.res[f - 1].crop.w == (k[c].crop.w ? k[c].crop.w : 3280) &&
+                  g_rec.res[f - 1].crop.h == (k[c].crop.h ? k[c].crop.h : 2464), "%u: the crop reported: %dx%d", c,
+              g_rec.res[f - 1].crop.w, g_rec.res[f - 1].crop.h);
+    }
+    /* A crop above what the quick modes see: the part that is there, not a stretched one. */
+    q20_engine_set_field(eng, 0);
+    q = new_req(f++, 640, 360, 0, 0, 0, 0);
+    q->r.crop = (struct q20_rect){0, 0, 3280, 700};
+    q20_engine_submit(eng, &q->r);
+    wait_done((int)f, 5);
+    CHECK(g_rec.res[f - 1].error == 0 && g_rec.status[f - 1][0] == 0, "a crop beyond the field: %d", g_rec.res[f - 1].error);
+    /* The rows are read at the same pace in every mode. */
+    CHECK(llabs(g_rec.res[0].readout_ns - 19940000) < 20000 && llabs(g_rec.res[f - 1].readout_ns - 14986000) < 20000,
+          "readout %lld and %lld ns", (long long)g_rec.res[0].readout_ns, (long long)g_rec.res[f - 1].readout_ns);
+    q20_engine_free(eng);
+}
+
+/* A preview and the same picture for the app or an encoder: drawn in one go; another size is drawn by itself. */
+static void case_engine_same_size(void)
+{
+    struct q20_engine *eng;
+    struct treq *q;
+
+    fake_reset(1, 0, NULL, NULL);
+    eng = open_engine(Q20_CARD_REAR, 0);
+    if (eng == NULL)
+        return;
+    q20_engine_submit(eng, &new_req(0, 640, 360, 320, 240, 0, 0)->r);
+    wait_done(1, 5);
+    CHECK(g_rec.locked_most == 1 && g_rec.status[0][0] == 0 && g_rec.status[0][1] == 0, "two sizes: %d locked, "
+          "status %d %d", g_rec.locked_most, g_rec.status[0][0], g_rec.status[0][1]);
+    q = new_req(1, 640, 360, 640, 360, 1280, 720);
+    q->r.jpeg.quality = 100;
+    q20_engine_submit(eng, &q->r);
+    wait_done(2, 5);
+    CHECK(g_rec.locked_most == 2 && g_rec.status[1][0] == 0 && g_rec.status[1][1] == 0 && g_rec.status[1][2] == 0,
+          "one size: %d locked, status %d %d %d", g_rec.locked_most, g_rec.status[1][0], g_rec.status[1][1],
+          g_rec.status[1][2]);
+    CHECK(g_rec.nonzero[1] && g_locked == 0, "filled %d, still locked %d", g_rec.nonzero[1], g_locked);
+    CHECK(q20_stub_quality == 95, "JPEG quality 100 is taken as %d", q20_stub_quality);
+    q20_engine_free(eng);
+}
+
 static void case_engine_still_without_memory(void)
 {
     struct fake_cam *rear;
@@ -963,6 +1620,21 @@ static void case_engine_still_without_memory(void)
     CHECK(g_rec.res[3].error == 0 && g_rec.res[3].mode == 0 && g_rec.jpeg_size[3] > 0,
           "still from the preview mode when the still mode has no memory: error %d mode %d size %d",
           g_rec.res[3].error, g_rec.res[3].mode, g_rec.jpeg_size[3]);
+    /* The same with the whole field: the photo keeps the frame of the preview. */
+    q20_engine_set_field(eng, 1);
+    rear->memory = 20L << 20;
+    for (f = 4; f < 7; f++)
+        q20_engine_submit(eng, &new_req(f, 640, 480, 0, 0, f == 6 ? 3280 : 0, 2464)->r);
+    wait_done(7, 10);
+    CHECK(g_rec.res[6].error == 0 && g_rec.res[6].mode == 3 && g_rec.jpeg_size[6] > 0, "whole field: error %d mode %d size %d",
+          g_rec.res[6].error, g_rec.res[6].mode, g_rec.jpeg_size[6]);
+    /* Memory that comes free a moment later is waited for. */
+    q20_engine_submit(eng, &new_req(7, 640, 480, 0, 0, 3280, 2464)->r);
+    usleep(100000);
+    rear->memory = 0;
+    wait_done(8, 10);
+    CHECK(g_rec.res[7].error == 0 && g_rec.res[7].mode == 1 && g_rec.jpeg_size[7] > 0, "a moment later: error %d mode %d size %d",
+          g_rec.res[7].error, g_rec.res[7].mode, g_rec.jpeg_size[7]);
     q20_engine_free(eng);
 }
 
@@ -1042,8 +1714,80 @@ static void case_engine_autofocus(void)
             locked = f;
     }
     CHECK(scan && locked, "scan %d, locked at %u", scan, locked);
-    CHECK(abs(rear->focus - 520) <= 60, "lens at %d, the scene is sharp at 520", rear->focus);
+    CHECK(abs(rear->focus - 520) <= 10, "lens at %d, the scene is sharp at 520", rear->focus);
+    CHECK(locked < 65, "locked %u frames after the trigger", locked - 5);
     q20_engine_free(eng);
+}
+
+/* The continuous mode in the engine: the lens follows the scene, and a picture waits for it. */
+static void focus_follows(int whole)
+{
+    struct timespec from, to;
+    struct fake_cam *rear;
+    struct q20_engine *eng;
+    struct treq *q;
+    uint32_t f;
+    int writes, streams, ms;
+
+    fake_reset(1, 0, &rear, NULL);
+    rear->best_focus = 520;
+    eng = open_engine(Q20_CARD_REAR, 0);
+    if (eng == NULL)
+        return;
+    q20_engine_set_field(eng, whole);
+    for (f = 0; f < 80; f++)
+        q20_engine_submit(eng, &new_req(f, 640, 480, 0, 0, 0, 0)->r);
+    wait_done(80, 15);
+    CHECK(g_rec.res[79].af_state == Q20_AF_STATE_PASSIVE_FOCUSED && abs(rear->focus - 520) <= 10,
+          "by itself: state %d, lens at %d, the scene is sharp at 520", g_rec.res[79].af_state, rear->focus);
+    CHECK(fabsf(g_rec.res[79].focus_diopters - 16.0f * (rear->focus - 316) / (744 - 316)) < 0.01f, "distance %.2f",
+          g_rec.res[79].focus_diopters);
+    /* The scene stays: so does the lens. */
+    writes = rear->focus_writes;
+    for (; f < 110; f++)
+        q20_engine_submit(eng, &new_req(f, 640, 480, 0, 0, 0, 0)->r);
+    wait_done(110, 15);
+    CHECK(rear->focus_writes == writes, "%d moves in a still scene", rear->focus_writes - writes);
+    /* Another scene. */
+    rear->best_focus = 350;
+    rear->light = 0.5f;
+    for (; f < 190; f++)
+        q20_engine_submit(eng, &new_req(f, 640, 480, 0, 0, 0, 0)->r);
+    wait_done(190, 15);
+    CHECK(g_rec.res[189].af_state == Q20_AF_STATE_PASSIVE_FOCUSED && abs(rear->focus - 350) <= 10,
+          "another scene: state %d, lens at %d, sharp at 350", g_rec.res[189].af_state, rear->focus);
+    /* And another, with a picture asked for before the focus could follow: it waits for the lens. */
+    rear->best_focus = 560;
+    rear->light = 1.0f;
+    for (; f < 198; f++)
+        q20_engine_submit(eng, &new_req(f, 640, 480, 0, 0, 0, 0)->r);
+    wait_done(198, 15);
+    CHECK(abs(rear->focus - 560) > 60, "too early to be there: %d", rear->focus);
+    streams = rear->streamons;
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    q = new_req(f++, 640, 480, 0, 0, 3280, 1852);
+    q->r.ctl.intent = Q20_INTENT_STILL_CAPTURE;
+    q20_engine_submit(eng, &q->r);
+    wait_done(199, 15);
+    clock_gettime(CLOCK_MONOTONIC, &to);
+    ms = (int)((to.tv_sec - from.tv_sec) * 1000 + (to.tv_nsec - from.tv_nsec) / 1000000);
+    CHECK(g_rec.res[198].error == 0 && g_rec.res[198].mode == (whole ? 1 : 2) && rear->streamons == streams + 1,
+          "the picture: %d, mode %d",
+          g_rec.res[198].error, g_rec.res[198].mode);
+    CHECK(abs(rear->focus - 560) <= 10 && g_rec.res[198].af_state == Q20_AF_STATE_PASSIVE_FOCUSED,
+          "taken with the lens at %d (state %d), the scene is sharp at 560", rear->focus, g_rec.res[198].af_state);
+    CHECK(ms < 3000, "it took %d ms", ms);
+    q20_engine_free(eng);
+}
+
+static void case_engine_focus_follows(void)
+{
+    focus_follows(0);
+}
+
+static void case_engine_focus_whole_field(void)
+{
+    focus_follows(1);
 }
 
 static void case_engine_stall_recovers(void)
@@ -1241,7 +1985,7 @@ static void case_engine_crop_zoom(void)
     q20_engine_submit(eng, &q->r);
     wait_done(2, 5);
     CHECK(g_rec.res[0].crop.w == 1640 && g_rec.res[0].crop.x == 820, "2x crop kept");
-    CHECK(g_rec.res[1].crop.w == 820 && g_rec.res[1].crop.h == 463, "zoom limited to 4x: %dx%d", g_rec.res[1].crop.w,
+    CHECK(g_rec.res[1].crop.w == 820 && g_rec.res[1].crop.h == 616, "zoom limited to 4x: %dx%d", g_rec.res[1].crop.w,
           g_rec.res[1].crop.h);
     {
         struct q20_rect r = q20_engine_fit((struct q20_rect){0, 0, 3280, 1852}, 640, 480);
@@ -1262,14 +2006,25 @@ static const struct {
     {"statistics", case_statistics},
     {"ae_converges", case_ae_converges},
     {"anti_banding", case_anti_banding},
+    {"mains_frequency", case_mains_frequency},
+    {"ae_long_frames", case_ae_long_frames},
     {"awb_grey_world", case_awb_grey_world},
-    {"af_sweep", case_af_sweep},
+    {"af_search", case_af_search},
+    {"af_continuous", case_af_continuous},
+    {"af_triggers", case_af_triggers},
+    {"af_distances", case_af_distances},
     {"nodes_and_sizes", case_nodes_and_sizes},
     {"engine_preview", case_engine_preview},
+    {"engine_dark", case_engine_dark},
+    {"engine_steady", case_engine_steady},
     {"engine_still", case_engine_still},
+    {"engine_fields", case_engine_fields},
+    {"engine_same_size", case_engine_same_size},
     {"engine_still_without_memory", case_engine_still_without_memory},
     {"engine_flash", case_engine_flash},
     {"engine_autofocus", case_engine_autofocus},
+    {"engine_focus_follows", case_engine_focus_follows},
+    {"engine_focus_whole_field", case_engine_focus_whole_field},
     {"engine_stall_recovers", case_engine_stall_recovers},
     {"engine_slow_driver", case_engine_slow_driver},
     {"colour_bars_per_order", case_colour_bars_per_order},

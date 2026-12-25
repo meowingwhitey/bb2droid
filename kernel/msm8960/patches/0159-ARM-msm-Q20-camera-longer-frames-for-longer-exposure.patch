@@ -1,0 +1,241 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenzo Giannoccaro <93546162+giannoccarol@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 22:31:52 +0100
+Subject: [PATCH] ARM: msm: Q20: camera: longer frames for longer exposures
+
+The capture driver kept every mode at its own frame time and clamped the
+exposure to it. The rear camera's preview mode has 16.6 ms frames, so in a
+room lit by a lamp the exposure stopped at 16.4 ms with the gain at its end,
+and the picture stayed dark.
+
+V4L2_CID_EXPOSURE_AUTO_PRIORITY ("Exposure, Dynamic Framerate", 0 after boot)
+now lets the client allow longer frames: an exposure beyond the mode's frame
+is written with a frame length of the exposure plus BB10's margin, up to
+250 ms and up to BB10's own exposure limits. These are the registers and
+ranges BB10's WriteExposureGain uses in low light. The front sensor has no
+frame length write in BB10's code; it lengthens the frame by itself.
+
+The wait before the receiver stops follows the frame time in use, and so does
+the older one while a change is on its way to the sensor.
+/proc/q20_cam_cap shows the frame time and the lens position.
+---
+ arch/arm/mach-msm/board-q20-camera-capture.c | 92 ++++++++++++++++----
+ 1 file changed, 75 insertions(+), 17 deletions(-)
+
+diff --git a/arch/arm/mach-msm/board-q20-camera-capture.c b/arch/arm/mach-msm/board-q20-camera-capture.c
+index 8384301e..6f181fc2 100644
+--- a/arch/arm/mach-msm/board-q20-camera-capture.c
++++ b/arch/arm/mach-msm/board-q20-camera-capture.c
+@@ -789,8 +789,14 @@ struct q20_cap_mode {
+  * BB10's runtime limits.
+  * The frame rate stays the mode's: the
+  * frame length written is the mode table's, so the exposure is clamped to
+- * it minus BB10's margin (S5K3H7 4, OV8835 14, A2030 0).
++ * it minus BB10's margin (S5K3H7 4, OV8835 14, A2030 0).  With the control
++ * V4L2_CID_EXPOSURE_AUTO_PRIORITY at 1 ("Exposure, Dynamic Framerate", 0
++ * after boot) a longer exposure makes the frame longer, as BB10 does in low
++ * light: exposure plus margin is written as the frame length, up to
++ * Q20_CAP_FRAME_MAX_US and exp_max.  The A2030 has no frame length write in
++ * BB10's code: it lengthens the frame by itself.
+  */
++#define Q20_CAP_FRAME_MAX_US	250000
+ struct q20_cap_limits {
+ 	u16 exp_min, exp_margin, exp_max;	/* lines */
+ 	s32 gain_min, gain_max, gain_def;	/* 1/256 x */
+@@ -974,6 +980,7 @@ struct q20_cap_node {
+ 	struct vb2_queue q;
+ 	struct v4l2_ctrl_handler hdl;
+ 	struct v4l2_ctrl *exposure, *gain, *focus, *pattern, *line_ns, *frame_lines, *sensor_id;
++	struct v4l2_ctrl *stretch;	/* longer frames for longer exposures allowed */
+ 	int mode;
+ 	u32 fourcc;			/* Bayer order reported (echo order ... > /proc/q20_cam_cap) */
+ 	struct file *owner;		/* the handle that asked for buffers */
+@@ -997,6 +1004,9 @@ static struct {
+ 	bool sensor_bars;		/* the test pattern is on in the sensor */
+ 	int sensor_mode;		/* mode table written, -1 */
+ 	int focus_now;			/* DRV201 position written, -1 */
++	u32 frame_us;			/* frame time of the settings written last */
++	u32 frame_was_us;		/* the one before, until the change is through */
++	ktime_t frame_at;		/* when it changed */
+ 	bool dead, asleep;
+ 	struct delayed_work idle_off;	/* Q20_CAP_HOLD_MS after a stop */
+ 	struct delayed_work watchdog;
+@@ -1007,7 +1017,6 @@ static struct {
+ 	bool irq_on;
+ 	int user;			/* who runs it: -1, a camera (V4L2) or Q20_CAP_GRAB */
+ 	const struct q20_cap_mode *mode;
+-	u32 frame_us;
+ 	int mode_idx;
+ 	u32 irqs_at_start;		/* no interrupt since the start: the VFE port may be halted */
+ 	bool port_tried;		/* the VFE port check was made for this power-up */
+@@ -1261,22 +1270,46 @@ static s32 q20_cap_gain_real(const struct q20_cap_sensor *s, u16 code)
+ 	return (code & 0x7f) * 8 * ((code & 0x80) ? 2 : 1) * ((code & 0x100) ? 2 : 1);
+ }
+ 
++/* Frame length for an exposure: the mode's, or longer when the exposure needs it (q20_cap_exp_lines()). */
++static u32 q20_cap_frame_lines(const struct q20_cap_sensor *s, const struct q20_cap_mode *m, u32 lines)
++{
++	return max_t(u32, m->frame_length, lines + s->lim->exp_margin);
++}
++
++/* The frame time of the settings just written; a change is on its way for up to three of the older frames. */
++static void q20_cap_frame_time(u32 us)
++{
++	if (us == q20_cap.frame_us)
++		return;
++	q20_cap.frame_was_us = q20_cap.frame_us;
++	q20_cap.frame_us = us;
++	q20_cap.frame_at = ktime_get();
++}
++
++/* The longest frame the sensor may still be in. */
++static u32 q20_cap_frame_now_us(void)
++{
++	if (q20_cap.frame_was_us > q20_cap.frame_us &&
++	    ktime_us_delta(ktime_get(), q20_cap.frame_at) < 3LL * q20_cap.frame_was_us)
++		return q20_cap.frame_was_us;
++	return q20_cap.frame_us;
++}
++
+ /*
+  * BB10's WriteExposureGain, in its order and grouped as it does.  OV8835:
+  * above.  S5K3H7:
+- * 0x0104 = 1, frame length (the mode's), lines, gain (8-bit halves), 0x0104
++ * 0x0104 = 1, frame length, lines, gain (8-bit halves), 0x0104
+  * = 0.  A2030: 0x0104 = 1, lines, 0x1000 | gain code, 0x0104 = 0 (frame
+- * length not written: the mode table's stays).
++ * length not written: the mode table's stays, and the sensor lengthens the
++ * frame for a longer exposure).
+  */
+-static int q20_cap_exp_gain_write(const struct q20_cap_sensor *s, const struct q20_cap_mode *m,
+-				  u32 lines, u16 code)
++static int q20_cap_exp_gain_put(const struct q20_cap_sensor *s, u16 fll, u32 lines, u16 code)
+ {
+ 	u8 a = s->addr;
+ 	int rc;
+ 
+ 	if (s->kind == Q20_CAM_SENSOR_OV8835) {
+ 		/* WriteExposureGain 0x8CD4: group 0 hold, VTS, exposure x 16, gain, end, launch */
+-		u16 fll = m->frame_length;
+ 		u32 e = lines << 4;
+ 
+ 		rc = q20_cap_i2c_write(s, Q20_CAP_K_W8, a, 0x3208, 0x00);
+@@ -1297,8 +1330,6 @@ static int q20_cap_exp_gain_write(const struct q20_cap_sensor *s, const struct q
+ 		return q20_cap_i2c_write(s, Q20_CAP_K_W8, a, 0x3208, 0xa0);
+ 	}
+ 	if (s->kind == Q20_CAM_SENSOR_S5K3H7) {
+-		u16 fll = m->frame_length;
+-
+ 		rc = q20_cap_i2c_write(s, Q20_CAP_K_W8, a, 0x0104, 1);
+ 		if (!rc)
+ 			rc = q20_cap_i2c_write(s, Q20_CAP_K_W8, a, 0x0340, fll >> 8);
+@@ -1323,13 +1354,26 @@ static int q20_cap_exp_gain_write(const struct q20_cap_sensor *s, const struct q
+ 	return q20_cap_i2c_write(s, Q20_CAP_K_W8, a, 0x0104, 0) ?: rc;
+ }
+ 
+-/* Lines for @us in mode @m, inside BB10's limits for that mode. */
+-static u32 q20_cap_exp_lines(const struct q20_cap_sensor *s, const struct q20_cap_mode *m, u32 us)
++static int q20_cap_exp_gain_write(const struct q20_cap_sensor *s, const struct q20_cap_mode *m,
++				  u32 lines, u16 code)
++{
++	u32 fll = q20_cap_frame_lines(s, m, lines);
++	int rc = q20_cap_exp_gain_put(s, fll, lines, code);
++
++	if (!rc)
++		q20_cap_frame_time((u32)div_u64((u64)fll * q20_cap_line_ns(s, m), 1000));
++	return rc;
++}
++
++/* Lines for @us in mode @m, inside BB10's limits for that mode (@stretch: for the longest frame). */
++static u32 q20_cap_exp_lines(const struct q20_cap_sensor *s, const struct q20_cap_mode *m, u32 us,
++			     bool stretch)
+ {
+ 	const struct q20_cap_limits *l = s->lim;
+ 	u32 ns = q20_cap_line_ns(s, m);
+ 	u32 lines = (u32)div_u64((u64)us * 1000 + ns / 2, ns);
+-	u32 max = m->frame_length > l->exp_margin ? m->frame_length - l->exp_margin : l->exp_min;
++	u32 frame = stretch ? max_t(u32, m->frame_length, Q20_CAP_FRAME_MAX_US * 1000 / ns) : m->frame_length;
++	u32 max = frame > l->exp_margin ? frame - l->exp_margin : l->exp_min;
+ 
+ 	if (max > l->exp_max)
+ 		max = l->exp_max;
+@@ -3486,6 +3530,8 @@ static int q20_cap_sensor_prepare(const struct q20_cap_sensor *s, int mode, bool
+ 		if (rc)
+ 			return rc;
+ 		q20_cap.sensor_mode = mode;
++		q20_cap.frame_us = q20_cap_frame_us(s, &s->modes[mode]);
++		q20_cap.frame_was_us = 0;	/* the sensor does not stream here */
+ 	}
+ 	if (bars && !q20_cap.sensor_bars) {
+ 		rc = q20_cap_run_tab(s, &s->bars);
+@@ -3500,7 +3546,7 @@ static int q20_cap_sensor_prepare(const struct q20_cap_sensor *s, int mode, bool
+ 	}
+ 	if (n) {
+ 		const struct q20_cap_mode *m = &s->modes[mode];
+-		u32 lines = q20_cap_exp_lines(s, m, n->exposure->cur.val);
++		u32 lines = q20_cap_exp_lines(s, m, n->exposure->cur.val, n->stretch->cur.val);
+ 		u16 code = q20_cap_gain_code(s, n->gain->cur.val);
+ 
+ 		rc = q20_cap_exp_gain_write(s, m, lines, code);
+@@ -3618,7 +3664,6 @@ static int q20_cap_start_hw(int user, const struct q20_cap_sensor *s, int mode,
+ 	spin_lock_irqsave(&q20_cap.irq_lock, flags);
+ 	q20_cap.user = user;
+ 	q20_cap.mode = m;
+-	q20_cap.frame_us = q20_cap_frame_us(s, m);
+ 	q20_cap.readout_ns = (u64)q20_cap_line_ns(s, m) * m->height;
+ 	q20_cap.mode_idx = mode;
+ 	q20_cap.irqs_at_start = q20_cap.irqs;
+@@ -3669,7 +3714,7 @@ static void q20_cap_stop_hw(void)
+ 		q20_cap_crumb("stop: sensor %s stream off", s->name);
+ 		q20_cap_run_tab(s, &s->off);
+ 		/* BB10's OutputStop: one frame time, 1 ms, then the CSI stop */
+-		q20_cap_wait_us(q20_cap.frame_us + 1000);
++		q20_cap_wait_us(q20_cap_frame_now_us() + 1000);
+ 	}
+ 	q20_cap_rx_stop();
+ 	q20_cap_fe_off();
+@@ -4344,15 +4389,24 @@ static int q20_cap_s_ctrl(struct v4l2_ctrl *c)
+ 
+ 	switch (c->id) {
+ 	case V4L2_CID_EXPOSURE:
+-		lines = q20_cap_exp_lines(s, m, c->val);
++		lines = q20_cap_exp_lines(s, m, c->val, n->stretch->cur.val);
+ 		code = q20_cap_gain_code(s, n->gain->cur.val);
+ 		if (q20_cap_node_live(n))
+ 			rc = q20_cap_exp_gain_write(s, m, lines, code);
+ 		if (!rc)
+ 			c->val = q20_cap_lines_us(s, m, lines);
+ 		break;
++	case V4L2_CID_EXPOSURE_AUTO_PRIORITY:
++		/* off again: a longer exposure goes back into the mode's frame */
++		lines = q20_cap_exp_lines(s, m, n->exposure->cur.val, c->val);
++		code = q20_cap_gain_code(s, n->gain->cur.val);
++		if (q20_cap_node_live(n) && q20_cap_lines_us(s, m, lines) != n->exposure->cur.val)
++			rc = q20_cap_exp_gain_write(s, m, lines, code);
++		if (!rc)
++			n->exposure->cur.val = q20_cap_lines_us(s, m, lines);
++		break;
+ 	case V4L2_CID_GAIN:
+-		lines = q20_cap_exp_lines(s, m, n->exposure->cur.val);
++		lines = q20_cap_exp_lines(s, m, n->exposure->cur.val, n->stretch->cur.val);
+ 		code = q20_cap_gain_code(s, c->val);
+ 		if (q20_cap_node_live(n))
+ 			rc = q20_cap_exp_gain_write(s, m, lines, code);
+@@ -4411,6 +4465,7 @@ static int __init q20_cap_ctrls_init(struct q20_cap_node *n)
+ 					q20_cap_lines_us(n->s, m, m->exposure));
+ 	n->gain = v4l2_ctrl_new_std(h, &q20_cap_ctrl_ops, V4L2_CID_GAIN, l->gain_min, l->gain_max, 1,
+ 				    l->gain_def);
++	n->stretch = v4l2_ctrl_new_std(h, &q20_cap_ctrl_ops, V4L2_CID_EXPOSURE_AUTO_PRIORITY, 0, 1, 1, 0);
+ 	if (n->s->vcm)
+ 		n->focus = v4l2_ctrl_new_std(h, &q20_cap_ctrl_ops, V4L2_CID_FOCUS_ABSOLUTE,
+ 					     l->focus_min, l->focus_max, 1, l->focus_def);
+@@ -5082,6 +5137,9 @@ static int q20_cap_proc_show(struct seq_file *m, void *v)
+ 	seq_printf(m, "frames: seq %u delivered %u dropped %u overflows %u bus errors %u irqs %u\n",
+ 		   q20_cap.seq, q20_cap.delivered, q20_cap.dropped, q20_cap.overflows,
+ 		   q20_cap.errors_bus, q20_cap.irqs);
++	if (q20_cap.held >= 0)
++		seq_printf(m, "sensor: %s, frame time %u us, lens at %d\n", q20_cap_sens[q20_cap.held]->name,
++			   q20_cap.frame_us, q20_cap.focus_now);
+ 	seq_printf(m, "status seen: VFE IRQ_STATUS_0 0x%08x IRQ_STATUS_1 0x%08x (OR of all)\n",
+ 		   q20_cap.status0_seen, q20_cap.status1_seen);
+ 	seq_printf(m, "counters: starts %lu stops %lu stalls %lu storms %lu i2c writes %lu refused %lu errors %lu\n",

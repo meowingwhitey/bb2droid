@@ -4,6 +4,7 @@
 /*
  * BlackBerry Classic (Q20): the software image pipeline of camera.q20. What it does and why: isp.h.
  *
+ * The preview has a path of its own (preview.c). This file makes the stills and their thumbnails, line by line.
  * Cost per output pixel (2 Krait cores at 1.5 GHz, one core used per frame), roughly:
  *   quad demosaic   4 table reads + a few adds per source cell, made once per used source line
  *   bilinear demosaic  about 12 adds and 3 table reads per source pixel
@@ -606,14 +607,8 @@ static void write_yuv_pair(const struct q20_image *img, int y, const uint8_t *a,
     }
 }
 
-int q20_isp_render(const struct q20_raw *raw, const struct q20_rect *crop, const struct q20_tone *tone,
-                   const struct q20_image *out, int quality)
+int q20_isp_check(const struct q20_image *out)
 {
-    struct q20_rowsrc *src;
-    const uint8_t *line;
-    uint8_t *prev = NULL;
-    int rc, y;
-
     if (out->width <= 0 || out->height <= 0)
         return -EINVAL;
     if (out->kind == Q20_IMG_YUV420) {
@@ -624,6 +619,22 @@ int q20_isp_render(const struct q20_raw *raw, const struct q20_rect *crop, const
                out->stride < out->width * (out->kind == Q20_IMG_RGB888 ? 3 : 4)) {
         return -EINVAL;
     }
+    return 0;
+}
+
+int q20_isp_render(const struct q20_raw *raw, const struct q20_rect *crop, const struct q20_tone *tone,
+                   const struct q20_image *out, int quality)
+{
+    struct q20_rowsrc *src;
+    const uint8_t *line;
+    uint8_t *prev = NULL;
+    int rc, y;
+
+    if (!quality)
+        return q20_preview_render(raw, crop, tone, out, 1);
+    rc = q20_isp_check(out);
+    if (rc < 0)
+        return rc;
     rc = q20_rowsrc_new(&src, raw, crop, tone, out->width, out->height, quality);
     if (rc < 0)
         return rc;
@@ -703,12 +714,9 @@ void q20_isp_stats(const struct q20_raw *raw, int black, int white, const struct
     st->luma = wsum > 0.0 ? lsum / wsum : 0.0;
     st->clipped = st->samples ? (double)clipped / st->samples : 0.0;
 
-    /* Focus measure: absolute differences of horizontally and vertically neighbouring greens (2 apart). */
+    /* Focus measure: the differences of horizontally and vertically neighbouring greens (2 apart), squared. */
     {
         struct q20_rect f;
-        double dsum = 0.0, gsum = 0.0;
-        uint32_t n = 0;
-        int x, y, x0, x1, y0, y1, ystep;
         if (focus != NULL && focus->w > 8 && focus->h > 8) {
             f = *focus;
         } else {
@@ -717,27 +725,6 @@ void q20_isp_stats(const struct q20_raw *raw, int black, int white, const struct
             f.w = raw->width / 3;
             f.h = raw->height / 3;
         }
-        x0 = clamp_int(f.x, 0, raw->width - 1);
-        y0 = clamp_int(f.y, 0, raw->height - 1);
-        x1 = clamp_int(f.x + f.w, x0 + 1, raw->width - 2);
-        y1 = clamp_int(f.y + f.h, y0 + 1, raw->height - 2);
-        /* At most about 200 lines of the window. */
-        ystep = (y1 - y0) / 200 > 1 ? ((y1 - y0) / 200) : 1;
-        for (y = y0; y < y1; y += ystep) {
-            int gx = cfa[y & 1][x0 & 1] == C_G ? x0 : x0 + 1;
-            int prev = q20_raw_pixel(raw, gx, y);
-            for (x = gx + 2; x < x1; x += 2) {
-                int cur = q20_raw_pixel(raw, x, y);
-                int down = q20_raw_pixel(raw, x, y + 2 < raw->height ? y + 2 : y);
-                dsum += abs(cur - prev) + abs(cur - down);
-                gsum += cur;
-                prev = cur;
-                n++;
-            }
-        }
-        if (n) {
-            double g = gsum / n - black;
-            st->contrast = (dsum / n) / (g > 16.0 ? g : 16.0) * 1000.0;
-        }
+        st->contrast = q20_preview_contrast(raw, black, f);
     }
 }

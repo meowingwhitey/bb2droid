@@ -8,14 +8,20 @@
  * One capture thread per open camera takes the requests in order. For each request it makes sure the sensor
  * streams in the right mode (preview mode for requests without a JPEG output, still mode with one), takes
  * the newest frame (frames older than the frame-rate cap allows are passed over: the rear sensor runs at
- * 60 fps in its preview mode and the clients get at most the request's fps maximum, 30 by default), runs
+ * 60 fps in its preview mode and the clients get at most the request's fps maximum, 30 by default; in the
+ * dark its frames grow with the exposure, down to the request's fps minimum), runs
  * the 3A on that frame, writes the new exposure, gain and lens position, reports the shutter, renders every
  * output into the buffers the glue maps, and hands the request back with what the frame was taken with.
  *
- * Coordinates: the "active array" is what the still mode shows (rear 3280x1852, front 1612x1208); every
- * mode used shows exactly that field at its own scale (rear preview 1640x926 = 2x2 binned). Crop regions
- * are in active-array coordinates; each output gets the largest centred part of the crop region with its
- * own aspect ratio.
+ * Coordinates: the "active array" is all the camera can show, at the scale of its photos (rear 3280x2464,
+ * front 1612x1208). Crop regions are in active-array coordinates; each output gets the largest centred part
+ * of the crop region with its own aspect ratio.
+ *
+ * Fields: the rear sensor's quick modes (1640x926 binned at 60 fps, 3280x1852 for the photo) show the 16:9
+ * middle of the active array, another pair (1640x1232 at 30 fps, 3280x2464) all of it. Outputs of which one
+ * is less wide than 16:9 come from the second pair, any others from the first. Preview and photo always
+ * come from the same pair, so they frame the same picture. A kernel before patch 0160 has no
+ * 1640x1232: then the 16:9 middle is the active array and there is one pair, as for the front camera.
  *
  * Failures never end the process: no frame -> the request fails as a whole (Q20_RES_NO_FRAME), a buffer
  * that could not be filled -> that output fails; three requests in a row without a frame -> the device
@@ -86,6 +92,7 @@ struct q20_res {
     struct q20_rect crop;   /* the crop region applied (active array) */
     uint32_t sequence;      /* sensor frame number */
     int mode;               /* sensor mode the frame came from */
+    int64_t readout_ns;     /* from the first row of the picture to the last */
 };
 
 struct q20_engine_ops {
@@ -104,27 +111,37 @@ struct q20_engine_ops {
     void (*device_error)(void *ctx);
 };
 
+/* Two modes that show the same part of the scene: one for the preview, one for photos. */
+struct q20_field {
+    int preview_mode, still_mode;   /* indices into node.modes */
+    int x, y, w, h;                 /* that part, in active-array coordinates */
+};
+
 /* What does not change while a camera is open. */
 struct q20_camera_cfg {
     const struct q20_sys *sys;
     struct q20_node_info node;
-    int preview_mode, still_mode;   /* indices into node.modes */
-    int active_w, active_h;         /* = the still mode's size */
+    struct q20_field quick;         /* the pair with the shortest frames */
+    struct q20_field whole;         /* the pair that shows the whole active array; may be the same one */
+    int active_w, active_h;         /* = whole.w, whole.h */
     int black, white;               /* raw levels, 10-bit */
     int has_flash;
     int fixed_focus;
-    float min_focus_diopters;
-    int hyperfocal;                 /* lens DAC code for preview */
+    float min_focus_diopters;       /* focus distance at the far end of the codes, focus_max */
+    int focus_min, focus_max;       /* lens DAC codes the focus searches */
+    int focus_far, hyperfocal;      /* those of infinity and of the hyperfocal distance */
     float fnumber, focal_mm;
     const char *make, *model;
     int latency;                    /* frames from a control write to the first frame taken with it */
     float dgain_max;
     float saturation;
+    int mains_hz;                   /* 50 or 60, for anti-banding AUTO (q20_mains_hz()) */
 };
 
-/* Chooses the preview and still modes of a node and the active array (see the top of this file).
- * 0, or -EINVAL when the node has no usable mode. */
-int q20_engine_pick_modes(const struct q20_node_info *node, int *preview_mode, int *still_mode);
+/* Chooses a node's two pairs of modes (see the top of this file). 0, or -EINVAL when it has no usable mode. */
+int q20_engine_pick_modes(const struct q20_node_info *node, struct q20_field *quick, struct q20_field *whole);
+/* 1 when an output of w x h shows more of the scene than the quick pair can. */
+int q20_engine_needs_whole(const struct q20_camera_cfg *cfg, int w, int h);
 
 struct q20_engine;
 
@@ -132,6 +149,8 @@ struct q20_engine;
 int q20_engine_new(const struct q20_camera_cfg *cfg, const struct q20_engine_ops *ops, struct q20_engine **out);
 /* Queues a request; blocks while Q20_PIPELINE_DEPTH requests are queued. 0 or a negative errno. */
 int q20_engine_submit(struct q20_engine *eng, struct q20_req *req);
+/* Which pair of modes the requests from here on run on (none may be in progress); the quick one at first. */
+void q20_engine_set_field(struct q20_engine *eng, int whole);
 /* Hands back every queued request as Q20_RES_FLUSHED and waits for the one in progress (its remaining
  * outputs fail when the flush comes before them). */
 void q20_engine_flush(struct q20_engine *eng);

@@ -8,7 +8,10 @@
 #      keys for the level the cameras claim, the paths the sources open, the init script, ueventd, SELinux, VINTF,
 #      features, camcorder profiles, the property, the build switches, the boot configurations). Python only.
 #   2. test_torch.c: the torch unit (../torch.c) against a fake kernel, and its node I/O (../torch_node.c).
-#   3. test_capture.c: the image pipeline, 3A, output sizes, V4L2 code and capture engine against a stand-in for
+#   3. test_preview.c: the preview picture (../preview.c) against the row source of ../isp.c, its output formats and
+#      the focus measure. Its NEON loops against the plain ones run on ARM only (an ARM computer, or the phone:
+#      the file says how); a line says so elsewhere.
+#      test_capture.c: the image pipeline, 3A, output sizes, V4L2 code and capture engine against a stand-in for
 #      the test kernel's capture driver (fake_v4l2.c: synthetic Bayer frames in real time, injected faults), with
 #      the JPEG stand-in jpeg_stub.c.
 #   4. test_yuv.c (../../gralloc-ion/hosttest/): the YUV buffer layouts of gralloc.q20ion that the camera writes.
@@ -35,9 +38,16 @@ status=0
 
 jpeg_test() {
     if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libjpeg; then
-        # shellcheck disable=SC2046 # pkg-config prints a list of words
-        "${CC:-cc}" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I"$here/stub" -I"$hal" \
-            $(pkg-config --cflags libjpeg) -o "$1/test_jpeg" "$here/test_jpeg.c" "$hal/jpeg.c" "$hal/isp.c" \
+        # GCC warns about two things clang does not: -Wmaybe-uninitialized in test_jpeg.c and -Wformat-truncation of
+        # the EXIF date in jpeg.c.
+        gcc_only=""
+        case $("${CC:-cc}" --version 2>/dev/null | head -n 1) in
+            *clang*) ;;
+            *) gcc_only="-Wno-maybe-uninitialized -Wno-format-truncation" ;;
+        esac
+        # shellcheck disable=SC2046,SC2086 # pkg-config prints a list of words; so is gcc_only
+        "${CC:-cc}" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter $gcc_only -I"$here/stub" -I"$hal" \
+            $(pkg-config --cflags libjpeg) -o "$1/test_jpeg" "$here/test_jpeg.c" "$hal/jpeg.c" "$hal/isp.c" "$hal/preview.c" \
             $(pkg-config --libs libjpeg) -lm && "$1/test_jpeg"
     else
         echo "skipped: test_jpeg (no libjpeg here: pkg-config libjpeg finds none; e.g. libjpeg-turbo8-dev or Homebrew jpeg-turbo)"
@@ -75,10 +85,13 @@ flags="-std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -pthread -I$he
 "${CC:-cc}" $flags -DQ20_TEST_NODE_IO -o "$work/test_torch_node" "$hal/torch_node.c" "$here/test_torch.c"
 # shellcheck disable=SC2086
 "${CC:-cc}" $flags -o "$work/test_capture" "$here/test_capture.c" "$here/fake_v4l2.c" "$here/jpeg_stub.c" \
-    "$hal/isp.c" "$hal/aaa.c" "$hal/streams.c" "$hal/v4l2.c" "$hal/engine.c" -lm
+    "$hal/isp.c" "$hal/preview.c" "$hal/aaa.c" "$hal/streams.c" "$hal/v4l2.c" "$hal/engine.c" -lm
+# shellcheck disable=SC2086
+"${CC:-cc}" $flags -o "$work/test_preview" "$here/test_preview.c" "$hal/isp.c" "$hal/preview.c" -lm
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I"$gralloc" -o "$work/test_yuv" "$gralloc/hosttest/test_yuv.c"
 "$work/test_torch" || status=1
 "$work/test_torch_node" || status=1
+"$work/test_preview" || status=1
 "$work/test_capture" || status=1
 "$work/test_yuv" || status=1
 
@@ -91,7 +104,7 @@ if [ -n "${BB2DROID_AOSP_HEADERS:-}" ]; then
         "$a/system/media/camera/src/camera_metadata.c" -o "$work/camera_metadata.o"
     # shellcheck disable=SC2086
     "${CC:-cc}" $flags $inc -DLOG_TAG=\"camera.q20\" -o "$work/test_hal3" "$here/test_hal3.c" "$here/fake_v4l2.c" \
-        "$here/jpeg_stub.c" "$hal/hal3.c" "$hal/metadata.c" "$hal/isp.c" "$hal/aaa.c" "$hal/streams.c" "$hal/v4l2.c" \
+        "$here/jpeg_stub.c" "$hal/hal3.c" "$hal/metadata.c" "$hal/isp.c" "$hal/preview.c" "$hal/aaa.c" "$hal/streams.c" "$hal/v4l2.c" \
         "$hal/engine.c" "$work/camera_metadata.o" -lm
     "$work/test_hal3" || status=1
 else

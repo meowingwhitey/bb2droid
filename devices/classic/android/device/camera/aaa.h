@@ -7,15 +7,19 @@
  *
  *   AE   from the luma statistics of each frame (isp.h). A damped step in log space towards a target mean;
  *        one step only after the frame shows the previous step (sensor latency). The total exposure is split
- *        into exposure time (first up to 1/30 s, then up to the frame time the frame-rate range allows),
- *        analogue gain (the sensor's range) and a digital gain (applied in the tone tables, at most 2x).
- *        Anti-banding keeps exposure times at whole flicker periods. Precapture runs until converged, with the
+ *        into exposure time (up to 1/30 s, then with more gain up to 1/20 s, then up to the frame time the
+ *        frame-rate range allows; a still goes there with less gain than the preview), analogue gain (the
+ *        sensor's range) and a digital gain (applied in the tone tables, at most 2x).
+ *        Anti-banding keeps exposure times at whole flicker periods; AUTO takes the mains frequency of the
+ *        phone's time zone (nothing here measures the flicker). Precapture runs until converged, with the
  *        flash (the torch LED) lit when the AE mode asks for it.
  *   AWB  grey world over the cells that are not clipped or too dark, smoothed over frames; presets for the
  *        other modes (rough sensor gains: no calibration data exists for these modules).
- *   AF   the lens rests at a fixed hyperfocal position for preview; a trigger runs a contrast sweep over the
- *        lens range (coarse, then fine around the best), two frames per position for the lens to settle and
- *        the frame to show it.
+ *   AF   by contrast. A search walks from where the lens is, a step per frame that shows it at rest, to the side where
+ *        the picture gets sharper and to the other one, until it is clearly past its sharpest on both. The lens goes
+ *        to the top of the parabola through the best place and its two neighbours, or to the hyperfocal distance when
+ *        no place stands out. A trigger starts a search. In the continuous modes the focus also watches the scene:
+ *        when contrast or light have become different ones and the picture is calm again, it searches by itself.
  *
  * Plain C, no Android header; the values below equal the Android enums (the glue checks that at compile time).
  */
@@ -92,6 +96,7 @@ struct q20_exposure_limits {
     int64_t frame_max_ns;           /* longest frame time the sensor can stretch to (= frame_ns if it cannot) */
     float again_min, again_max;     /* analogue gain */
     float dgain_max;                /* digital gain in the tone tables */
+    int mains_hz;                   /* 50 or 60: what anti-banding AUTO goes by (0: 50) */
 };
 
 /* One exposure: what a frame was taken with, or what the AE asks for. */
@@ -124,6 +129,10 @@ void q20_ae_frame(struct q20_ae *ae, const struct q20_ctl *ctl, const struct q20
 void q20_ae_resplit(struct q20_ae *ae, const struct q20_ctl *ctl, const struct q20_exposure_limits *lim);
 /* ISO the result reports for a gain (100 at 1x). */
 int32_t q20_ae_iso(const struct q20_exposure *e);
+/* The frame time an exposure needs: the mode's, or longer (the same margin after the exposure). */
+int64_t q20_ae_frame_ns(const struct q20_exposure_limits *lim, int64_t exp_ns);
+/* The mains frequency where a time zone lies (an Olson name such as Europe/Rome): 50 or 60, 50 when unknown. */
+int q20_mains_hz(const char *timezone);
 /* Exposure for manual control (control mode OFF or AE mode OFF), clamped to the limits. */
 void q20_ae_manual(const struct q20_ctl *ctl, const struct q20_exposure_limits *lim, struct q20_exposure *out);
 
@@ -136,31 +145,50 @@ struct q20_awb {
 void q20_awb_init(struct q20_awb *awb);
 void q20_awb_frame(struct q20_awb *awb, const struct q20_ctl *ctl, const struct q20_stats *st);
 
-#define Q20_AF_MAX_STEPS 16
-struct q20_af {
-    int fixed;              /* fixed-focus lens: no focus control */
-    int min, max;           /* lens control range (DAC codes) */
-    int hyperfocal;         /* rest position for preview */
-    int pos;                /* lens position asked for */
-    int state;
-    int mode;
-    int moved;              /* frames since the lens was last moved (lens state MOVING while < settle) */
-    int settle;             /* frames to wait at a position */
-    /* sweep */
-    int sweeping;           /* 0 none, 1 coarse, 2 fine */
-    int n, i;               /* positions in this pass, current index */
-    int positions[Q20_AF_MAX_STEPS];
-    double values[Q20_AF_MAX_STEPS];
-    int best_pos;
-    double best, worst;
-    int frames;             /* frames in this sweep */
+/* What the AF is told about a frame. */
+struct q20_af_view {
+    double contrast;        /* the focus measure (struct q20_stats) */
+    double light;           /* how bright the scene is: the mean level over exposure time and gain, in any unit */
+    int settled;            /* it shows the lens at rest where it was last sent */
+    int steady;             /* the exposure is not on its way to another one */
+    int lit;                /* the flash LED was on */
 };
 
-void q20_af_init(struct q20_af *af, int fixed, int min, int max, int hyperfocal);
-/* One frame: st->contrast is the focus measure of a frame taken with the lens at the position asked for
- * af->moved frames ago. Updates af->pos (the engine moves the lens) and af->state. min_focus_diopters maps
- * android.lens.focusDistance onto the lens range for AF OFF. */
-void q20_af_frame(struct q20_af *af, const struct q20_ctl *ctl, const struct q20_stats *st, float min_focus_diopters);
+#define Q20_AF_MAX_STEPS 32
+struct q20_af {
+    int fixed;              /* fixed-focus lens: no focus control */
+    int min, max;           /* lens codes a search covers */
+    int far, rest;          /* lens codes of infinity, and of the hyperfocal distance: where nothing can be focused on */
+    int pos;                /* lens code asked for */
+    int state;
+    int mode;
+    int settled;            /* the last frame showed the lens at rest */
+    /* the search */
+    int search;             /* running */
+    int active;             /* a trigger of the AUTO mode asked for it */
+    int lock;               /* a trigger of a continuous mode waits for its end */
+    int up;                 /* the side it walks to, 1: near */
+    int frames;
+    int n, best, low, high; /* places measured; the best, the last ones on the two sides */
+    int at[Q20_AF_MAX_STEPS];
+    double value[Q20_AF_MAX_STEPS];
+    /* the watch over the scene (continuous modes) */
+    int stale;              /* the focus is not one of this scene: a search is due */
+    int focused;            /* what the last search found: 1 a sharpest place, -1 none; 0: there was none yet */
+    int known;              /* frames averaged into the next two */
+    double contrast, light; /* of the scene in focus (light: also of the scene a search began with) */
+    int lit;
+    int unlike, alike, calm, waited, tries;
+    double last_contrast, last_light;
+};
+
+/* min..max: the codes a search covers, far: infinity, rest: the hyperfocal distance (clamped to the range). */
+void q20_af_init(struct q20_af *af, int fixed, int min, int max, int far, int rest);
+/* One frame. Updates af->pos (the engine moves the lens) and af->state. min_focus_diopters, the focus distance at
+ * the code max, maps android.lens.focusDistance onto the codes far..max for AF OFF. */
+void q20_af_frame(struct q20_af *af, const struct q20_ctl *ctl, const struct q20_af_view *view, float min_focus_diopters);
+/* A picture is about to be taken: a search that is due starts now. Returns whether one is running. */
+int q20_af_hurry(struct q20_af *af);
 /* The lens state and the focus distance (diopters, uncalibrated scale) the result reports. */
 int q20_af_lens_state(const struct q20_af *af);
 float q20_af_diopters(const struct q20_af *af, float min_focus_diopters);

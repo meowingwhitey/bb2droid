@@ -213,6 +213,7 @@ int q20_v4l2_probe(const struct q20_sys *sys, const char *path, struct q20_node_
     query_range(sys, fd, V4L2_CID_GAIN, &info->gain);
     query_range(sys, fd, V4L2_CID_FOCUS_ABSOLUTE, &info->focus);
     query_range(sys, fd, Q20_CID_TEST_PATTERN, &info->pattern);
+    query_range(sys, fd, V4L2_CID_EXPOSURE_AUTO_PRIORITY, &info->stretch);
     rc = 0;
 out:
     sys->close(fd);
