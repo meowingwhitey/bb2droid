@@ -26,6 +26,11 @@ QNX.
    - with `--tzwdt-state <file>` (written by `tzwdt-state export`, `bb10/tz-watchdog-state`) places this
      boot's TrustZone watchdog state where the payload or the kernel needs it to keep petting the
      TrustZone watchdog;
+   - waits until the GPU's core clock has been off for 40 ms, at most 3 s, then goes on in any case: BB10
+     may still be drawing the boot chooser's last words, and a GPU handed over in the middle of a frame
+     goes on reading commands and page tables in memory that is the new kernel's by then. One clock
+     register is read, nothing is written, and the line `LOADER handoff gpu:` says what was seen. The
+     kernel lets a GPU that comes over running all the same finish (kernel patch 0158);
    - pets the AP watchdog once, masks interrupts, sends CPU1 to the park stub in the park page
      (MMU and data cache off; the parked core stays there until the kernel writes an entry address
      into the stub's release word), and on CPU0 switches the table, turns the data cache and the

@@ -57,6 +57,7 @@ These need only Python 3 and a C compiler:
 python3 kernel/msm8960/make-atags.py selftest
 python3 kernel/msm8960/patch-crumb-addr.py selftest
 python3 kernel/msm8960/tz-proto-test.py
+python3 kernel/msm8960/gpu-quiet-test.py
 python3 bb10/payload/make-payload.py --selftest
 python3 bb10/loader/pack-bundle.py selftest
 python3 -I installer/sdcard/sdcard.py selftest

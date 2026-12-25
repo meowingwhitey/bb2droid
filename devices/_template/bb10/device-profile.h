@@ -17,6 +17,7 @@
 
 /* TrustZone RAM, inclusive: DEV_TZ_RAM_FIRST, DEV_TZ_RAM_LAST */
 /* Timer and watchdog block: DEV_KPSS_BASE */
+/* Optional, the GPU's core clock register and the bit that is set while it runs: DEV_GPU_CLOCK_REG, DEV_GPU_CLOCK_ON */
 /* Preserved-memory region and its unused tail (inclusive): DEV_PMEM_BASE, DEV_PMEM_SIZE,
  * DEV_PMEM_TAIL_FIRST, DEV_PMEM_TAIL_LAST */
 /* Lowest address of the handoff blob: DEV_BLOB_FLOOR */

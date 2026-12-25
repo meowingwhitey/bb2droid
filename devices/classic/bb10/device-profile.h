@@ -26,6 +26,11 @@
 /* KPSS timer and watchdog block, CPU0 view (msm-3.4: MSM8960_TMR0_PHYS). */
 #define DEV_KPSS_BASE 0x0208A000u
 
+/* The GPU's core clock (GFX3D_CC of the MMSS clock controller) and its branch bit, set while the clock runs. Only read:
+ * the loader waits with the jump until BB10 has nothing to draw. A profile without these two does not wait. */
+#define DEV_GPU_CLOCK_REG 0x04000080u
+#define DEV_GPU_CLOCK_ON 0x00000001u
+
 /* The preserved-memory region the stock startup reserves, and the tail of it that the stock
  * software leaves unused (where the trace object and the park page are reserved). */
 #define DEV_PMEM_BASE 0xBF1F7000u

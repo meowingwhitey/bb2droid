@@ -422,6 +422,7 @@ bb10/autostart-hook/hosttest/run.sh                     # last line: failsafe-te
 python3 kernel/msm8960/make-atags.py selftest
 python3 kernel/msm8960/patch-crumb-addr.py selftest
 python3 kernel/msm8960/tz-proto-test.py
+python3 kernel/msm8960/gpu-quiet-test.py
 python3 kernel/msm8960/check-image.py q20_defconfig
 python3 kernel/msm8960/check-image.py --android q20_android_defconfig
 python3 kernel/msm8960/check-image.py --android --test q20_android_test_defconfig

@@ -2152,6 +2152,60 @@ static int pmem_lookup(uint32_t want_pa, uint32_t *size, int park)
     return 0;
 }
 
+/* ---- the GPU before the jump ---------------------------------------------------------------
+ * QNX's driver stops the GPU's core clock when everything asked for has been drawn. A jump in the
+ * middle of a frame leaves the GPU running through commands and page tables in memory that is the
+ * new kernel's from then on. The kernel lets it finish as early as it can (q20_gpu_quiet()); it is
+ * better not to hand one over. So the jump waits until the clock has been off for GPU_QUIET_MS: the
+ * boot chooser's last words on the screen are such a frame. It goes ahead after GPU_WAIT_MS in any
+ * case, because something that moves on the screen must not keep Android from starting. One
+ * register is read, nothing is written. */
+#define GPU_QUIET_MS 40u
+#define GPU_WAIT_MS 3000u
+
+static void gpu_quiet(void)
+{
+#ifdef DEV_GPU_CLOCK_REG
+    struct tio_map map;
+    volatile uint32_t looks = 0, running = 0, last = 0;
+    volatile uint64_t begin, off_since, now;
+    volatile int quiet = 0, ok = 0;
+
+    if (tio_map_ro(DEV_GPU_CLOCK_REG, 4, &map) != 0) {
+        out("LOADER handoff gpu: the clock register cannot be mapped, going on without a look\n");
+        return;
+    }
+    begin = off_since = now = now_ns();
+    if (TIO_GUARD()) {
+        /* bounded by the number of looks too: a look takes 1 ms or more, also when the time stands still */
+        while (!quiet && looks < GPU_WAIT_MS && now - begin < GPU_WAIT_MS * 1000000ull) {
+            last = *(const volatile uint32_t *)(const volatile void *)map.p;
+            looks++;
+            now = now_ns();
+            if (last & DEV_GPU_CLOCK_ON) {
+                running++;
+                off_since = now;
+            } else if (now - off_since >= GPU_QUIET_MS * 1000000ull) {
+                quiet = 1;
+            }
+            if (!quiet)
+                sleep_ms(1);
+        }
+        ok = 1;
+        TIO_UNGUARD();
+    } else {
+        out("LOADER handoff gpu clock read");
+        tio_report_fault();
+    }
+    tio_unmap(&map);
+    if (ok)
+        out("LOADER handoff gpu: clock register 0x%08lx, running in %lu of %lu looks, waited %lu ms: %s\n",
+            (unsigned long)last, (unsigned long)running, (unsigned long)looks,
+            (unsigned long)((now - begin) / 1000000ull),
+            quiet ? "it has stopped" : "it does NOT stop, going on (the kernel holds it)");
+#endif
+}
+
 /* The ring is an auxiliary channel the payload appends to: its magic must be there now. */
 static int ring_check(uint32_t ring_pa, uint32_t want)
 {
@@ -3022,6 +3076,7 @@ static int cmd_handoff(const char *path, uint32_t pmem_base, uint32_t park_base,
     a->park_ret = park_ret;
     a->park_iters = cap_for(PARK_MS);
     a->back_iters = cap_for(BACK_MS);
+    gpu_quiet(); /* before T1 starts: its wait for GO is bounded */
     g_t1_fn = crit_handoff_t1_real;
     if ((rc = t1_start()) != 0)
         return tio_end(rc, rc == 3 ? "CPU1-UNAVAILABLE" : "PREPARE-FAILED");

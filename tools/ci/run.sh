@@ -100,6 +100,7 @@ host-tests)
     step "make-atags.py selftest" python3 kernel/msm8960/make-atags.py selftest
     step "patch-crumb-addr.py selftest" python3 kernel/msm8960/patch-crumb-addr.py selftest
     step "tz-proto-test.py" python3 kernel/msm8960/tz-proto-test.py
+    step "gpu-quiet-test.py" python3 kernel/msm8960/gpu-quiet-test.py
     step "make-payload.py selftest" python3 bb10/payload/make-payload.py --selftest
     step "pack-bundle.py selftest" python3 bb10/loader/pack-bundle.py selftest
     step "sdcard.py selftest" python3 -I installer/sdcard/sdcard.py selftest

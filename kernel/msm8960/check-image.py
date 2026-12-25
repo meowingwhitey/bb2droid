@@ -837,6 +837,8 @@ PRESENT_MODEM = ['q20_mdm_setup', 'q20_mdm_init', 'q20_mdm_open', 'q20_mdm_read'
                  'q20_bd_quiesce', 'q20_bd_proc_show', 'q20_bd_reboot_event', 'q20_bd_watch_fn', 'q20_bd_smp_fn', 'q20_bd_diag_fn',
                  'q20_a2_map_io', 'q20_devmem_ok']
 ABSENT_NO_MODEM = r'^(q20_(mdm|bd|a2)_.*|q20_devmem_ok)$'
+# Both Android configurations (patch 0158): a GPU that BB10 left at work finishes before Linux uses any memory.
+PRESENT_HANDOFF = ['q20_gpu_quiet']
 # Test aid of the test configuration (patches 0111-0113, CONFIG_Q20_CAMERA_CAPTURE): camera capture.
 PRESENT_CAPTURE = ['q20_cam_hold', 'q20_cam_unhold', 'q20_cam_bus', 'q20_cap_setup', 'q20_cap_init', 'q20_cap_i2c_write',
                    'q20_cap_irq', 'q20_cap_rt', 'q20_cap_panic_event', 'q20_cap_s5k3h7_init',
@@ -1179,6 +1181,8 @@ def check_vmlinux(elf, cfg):
                 row('OK' if nm in names else 'FAIL', nm, 'present' if nm in names else 'missing (CONFIG_EXTRA_FIRMWARE names it)')
         else:
             row('WARN', 'GPU microcode', 'none built in (CONFIG_EXTRA_FIRMWARE is empty): the GPU cannot start. A build check, not a kernel for a phone')
+        for nm in PRESENT_HANDOFF:
+            row('OK' if nm in names else 'FAIL', nm, 'present' if nm in names else 'missing (patch 0158)')
         if TEST:
             if HARDENED:
                 found = [nm for nm in PRESENT_TEST_AIDS if nm in names]
@@ -1658,6 +1662,7 @@ def check_callgraph(elf):
         check_night4_calls(start, edges)
         check_modem_calls(start, edges)
     if ANDROID:
+        check_handoff_calls(start, edges)
         check_led_calls(start, edges)
         # u_serial.c (patch 0105): the hangup of ttyGS* discards what the host has not taken (flush_buffer), and
         # gs_chars_in_buffer() reports nothing while the tty is hung up, so a shell in tcsetattr(TCSADRAIN) cannot hold it up.
@@ -1842,7 +1847,8 @@ IOMAP = [
     (0xFA704000, 'SAW3'), (0xFA705000, '?'), (0xFA800000, 'HDMI'), (0xFA801000, 'RPM'),
     (0xFA802000, 'RPM_MPM'), (0xFA803000, '?'),
     # test (patch 0119): q20_a2_map_io's static mappings of the A2 BAM and of QNX's pipe 5 descriptor FIFO
-    (0xFA880000, 'A2_BAM'), (0xFA882000, '?'), (0xFA884000, 'A2_FIFO'), (0xFA888000, '?'),
+    (0xFA880000, 'A2_BAM'), (0xFA882000, '?'), (0xFA884000, 'A2_FIFO'), (0xFA888000, 'GPU'),   # GPU: q20_gpu_quiet (patch 0158)
+    (0xFA88A000, '?'),
 ]
 # (region, function name regex) -> reason. For a function reached from the init path that holds an address of that region as a constant.
 IOMAP_OK = [
@@ -1895,6 +1901,10 @@ IOMAP_OK_ANDROID = [
     ('TLMM', r'^(q20_touch_.*|q20_oj_.*)$',
      'read only: GPIO_IN_OUT bit 0 of the attention lines TLMM 67 (touch) and 7 (trackpad) (the chip is read only while the line is low), the levels of 11 and 18 for sysfs info'),
     ('CLK_CTL', r'^q20_sd_dbg_set_ios$', 'only with q20_sd=debug or rw-debug, read only: SDC3_HCLK_CTL, CLK_HALT_DFAB_STATE (the controller is read only after seeing the bus clock run), SDC3_APPS_CLK_NS'),
+    # At map_io (patch 0158): the GPU BB10 left at work
+    ('MMSS_CLK_CTL', r'^q20_gpu_quiet$', 'read only: GFX3D_CC, GFX3D_GFS_CTL, the halt and reset registers'),
+    ('GPU', r'^q20_gpu_quiet$', 'only with the domain, the core clock and the interface clock on and no reset asserted: reads RBBM_STATUS. One '
+                                'write, only when the GPU does not get idle by itself: CP_ME_CNTL b28 (micro engine halt)'),
 ]
 
 
@@ -3591,6 +3601,14 @@ def check_power_calls(start, edges):
 
 LED_FORBIDDEN_CALLS = ('i2c_transfer', 'set_l2_indirect_reg', '__arm_ioremap', 'regulator_enable', 'regulator_disable',
                        'regulator_set_voltage', 'msm_rpm_set', 'msm_rpm_set_noirq', 'gpio_tlmm_config', 'clk_enable', 'clk_set_rate')
+
+
+def check_handoff_calls(start, edges):
+    """Android profile, item 7 part: a GPU that BB10 left at work is dealt with at map_io (patch 0158)."""
+    fs = [f for f, nm in start.items() if nm.split('.')[0] == 'q20_gpu_quiet']
+    c = sorted(set(start[f].split('.')[0] for f, ts in edges.items() if any(x in ts for x in fs)))
+    row('OK' if c == ['q20_map_io'] else 'FAIL', 'q20_gpu_quiet, before the page allocator has given anything out',
+        'called by %s (must be q20_map_io alone)' % (', '.join(c) or 'nothing'))
 
 
 def check_led_calls(start, edges):

@@ -1,0 +1,272 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenzo Giannoccaro <93546162+giannoccarol@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 11:48:50 +0100
+Subject: [PATCH] ARM: msm: Q20: gpu: let a GPU that BB10 handed over at work
+ finish
+
+BB10 stops the GPU's clock when it has nothing to draw, but the handoff can
+come in the middle of a frame: 3 of 7 recorded starts of one phone found the
+core clock on and an access stalled in the GPU's SMMU. Until it stalls, such a
+GPU follows commands and page tables that lie in memory Linux has already
+taken, and nothing looked at it for the first 8 seconds.
+
+At map_io, before any page has been given out, a GPU with its clock on now
+gets the time to finish what BB10 had asked for (RBBM_STATUS, a bounded
+number of reads). When it does not finish, the micro engine of its command
+processor is halted and the reads go on until the pipeline and the memory hub
+have nothing left. A GPU that is stopped is left alone.
+
+Nothing is put into reset: with accesses still on their way that would first
+take halting the GPU's port at the fabric, as footswitch-8x60.c does.
+
+/proc/q20_gpu has a line "handoff:" with what was found.
+---
+ arch/arm/mach-msm/board-q20-gpu.c        | 136 +++++++++++++++++++++--
+ arch/arm/mach-msm/board-q20.c            |   2 +
+ arch/arm/mach-msm/include/mach/q20_gpu.h |  10 ++
+ 3 files changed, 136 insertions(+), 12 deletions(-)
+
+diff --git a/arch/arm/mach-msm/board-q20-gpu.c b/arch/arm/mach-msm/board-q20-gpu.c
+index 3a31edfc..c1e2c07c 100644
+--- a/arch/arm/mach-msm/board-q20-gpu.c
++++ b/arch/arm/mach-msm/board-q20-gpu.c
+@@ -70,8 +70,9 @@
+  * handlers installed too, ours come later and pass on what is not ours.
+  *
+  * Command line:
+- *   q20_gpu=off          (default) nothing is mapped, read or written, and
+- *                        kgsl does not initialise
++ *   q20_gpu=off          (default) no step runs and kgsl does not
++ *                        initialise.  A GPU handed over at work is brought to
++ *                        a stop all the same (q20_gpu_quiet())
+  *   q20_gpu=probe        found+bus+core+power+reset+id+smmu
+  *   q20_gpu=kgsl         the same, then register
+  *   q20_gpu=manual       nothing at boot; steps are written to /proc/q20_gpu
+@@ -222,11 +223,29 @@
+  * GPU drawing: GFX3D_CC 0x80ff08a5 (branch on, bank 1, PLL2), context 0 FSR
+  * 0x4000000a (SS b30, APF b3, TF b1) and RBBM_STATUS 0x80050110 (GUI active
+  * b31, MH busy b18, CP busy b16) after the reset step's pulse and for as
+- * long as the kernel lived.  QNX's driver, like msm_iommu.c, sets "stall on a
+- * context fault": the access that faulted waits in the SMMU until RESUME is
+- * written, and nobody was left to write it.  The GPU's memory interface
+- * waits with it, through the core reset; kgsl's first start then waits 20 s
+- * for an idle GPU and goes into its hang handling.  So the smmu step:
++ * long as the kernel lived.  Later 3 of 7 recorded handoffs were like that.
++ * QNX's driver, like msm_iommu.c, sets "stall on a context fault": the access
++ * that faulted waits in the SMMU until RESUME is written, and nobody was left
++ * to write it.  The GPU's memory interface waits with it, through the core
++ * reset; kgsl's first start then waits 20 s for an idle GPU and goes into its
++ * hang handling.
++ *
++ * Until it stalls, such a GPU goes on through commands and page tables in
++ * memory that is Linux's now, and can write anywhere.  So q20_gpu_quiet(), at
++ * map_io, before the page allocator has given anything out, lets it finish:
++ * with the domain and the core clock on, RBBM_STATUS is read until the GPU is
++ * idle, at most Q20_GPU_QUIET_READS times.  Its last commands end in BB10's
++ * buffers, which nobody uses yet.  If they do not end, the command processor's
++ * micro engine is halted (CP_ME_CNTL, what kgsl's adreno_ringbuffer_stop()
++ * writes), and the reads go on until the pipeline and the memory hub have
++ * nothing left.  Nothing is put into reset here: a core that is reset with
++ * reads on their way never takes the answers, and the answers of everybody
++ * else wait behind them in the fabric.  footswitch-8x60.c halts the GPU's port
++ * at the fabric first, which takes the RPM.  A GPU whose clock is stopped
++ * cannot write: it is left as it is, and nothing but the clock controller is
++ * read.
++ *
++ * And the smmu step, for a GPU that stalled all the same:
+  *
+  *   - for a context with FSR != 0, before translation goes off: FAR, FSYNR0,
+  *     FSYNR1 and ACTLR are read for the log, FSR is written back (its bits
+@@ -241,13 +260,13 @@
+  *     for up to Q20_GPU_IDLE_MS;
+  *   - fails (-EBUSY, one line with the registers) when RBBM_STATUS is still
+  *     not 0x110 or a context keeps its fault.  kgsl-3d0 is then not
+- *     registered (board_q20_gpu.smmu_must) and Android has no GPU, but the
+- *     kernel lives.  With smmu_must=0 kgsl's own check of the first start
++ *     registered (board_q20_gpu.smmu_must) and Android draws in software, but
++ *     the kernel lives.  With smmu_must=0 kgsl's own check of the first start
+  *     (adreno_start(), CONFIG_Q20_GPU) fails the open instead.
+  *
+- *   A handoff with the GPU idle and no fault gets one more read of
+- *   RBBM_STATUS and no write.  /proc/q20_gpu: the "smmu:" line also has
+- *   fsr_found, fsr_now, faults_cleared, rbbm_status and reset_again.
++ *   /proc/q20_gpu: the "handoff:" line says what q20_gpu_quiet() found and did,
++ *   the "smmu:" line also has fsr_found, fsr_now, faults_cleared, rbbm_status
++ *   and reset_again.
+  *
+  * Not touched: the RPM (three words of its message RAM are read for
+  * q20_gpu_mhz=192 and above; no request), TrustZone, the PMIC (for
+@@ -283,11 +302,13 @@
+ #include <linux/msm_ion.h>
+ 
+ #include <asm/mach-types.h>
++#include <asm/mach/map.h>
+ #include <asm/bug.h>
+ #include <asm/div64.h>
+ #include <asm/signal.h>
+ #include <asm/ptrace.h>
+ #include <mach/irqs.h>
++#include <mach/msm_iomap.h>
+ #include <mach/kgsl.h>
+ #include <mach/clk-provider.h>
+ #include <mach/q20_gpu.h>
+@@ -429,6 +450,10 @@ static char q20_gpu_pll2_why[200] = "not asked for";
+ #define A2_RBBM_PERIPHID2	(0x03FA << 2)
+ #define A2_RBBM_STATUS		(0x05D0 << 2)
+ #define A2_RBBM_STATUS_IDLE	0x110	/* is_adreno_rbbm_status_idle() of adreno.c */
++/* Pipeline, caches and memory hub at work: the busy bits of a2xx_reg.h without the command processor's own (b9, b16, b31). */
++#define A2_RBBM_STATUS_WORK	0x5F6C5C20
++#define A2_CP_ME_CNTL		(0x01F6 << 2)
++#define A2_CP_ME_HALT		BIT(28)
+ 
+ /* ---- MSM SMMU v0 (msm_iommu_hw-8xxx.h), as in board-q20-display.c -------- */
+ #define SMMU_CTX(n)		((n) << 12)
+@@ -452,6 +477,8 @@ static char q20_gpu_pll2_why[200] = "not asked for";
+ #define SMMU_RESUME_TNR		BIT(0)
+ #define Q20_GPU_SMMU_TRIES	4	/* clear and terminate, per look at a context */
+ #define Q20_GPU_IDLE_MS		50	/* RBBM_STATUS idle after the second reset pulse */
++#define Q20_GPU_QUIET_VIRT	0xFA888000	/* static mapping of Q20_GPU_MAP, for map_io */
++#define Q20_GPU_QUIET_READS	200000	/* of RBBM_STATUS; udelay() is not calibrated yet */
+ 
+ /* ---- parameters ---------------------------------------------------------- */
+ 
+@@ -662,6 +689,86 @@ static void q20_gpu_guarded_write(u32 v, void __iomem *p, bool *bad)
+ 		*bad = true;
+ }
+ 
++/* ---- at the handoff --------------------------------------------------------- */
++
++static struct {
++	u32 cc, gfs, status0, status;
++	unsigned int reads;
++	bool looked, on, read, halted;
++} q20_gpu_handoff;
++
++static const char *q20_gpu_handoff_word(void)
++{
++	if (!q20_gpu_handoff.read)
++		return "not read";
++	if (q20_gpu_handoff.status == A2_RBBM_STATUS_IDLE)
++		return "idle";
++	return q20_gpu_handoff.status & A2_RBBM_STATUS_WORK ? "NOT idle" : "drained";
++}
++
++/* Reads until none of the bits in busy is set or the reads run out. */
++static void __init q20_gpu_drain(void __iomem *gpu, u32 busy, unsigned int reads)
++{
++	u32 st = q20_gpu_handoff.status;
++
++	while ((busy ? st & busy : st != A2_RBBM_STATUS_IDLE) && reads--) {
++		st = readl_relaxed(gpu + A2_RBBM_STATUS);
++		q20_gpu_handoff.reads++;
++	}
++	q20_gpu_handoff.status = st;
++}
++
++/*
++ * q20_map_io(), after the clock controller's static mapping: see "GPU live at
++ * the handoff" above.  At most one write, CP_ME_CNTL.
++ */
++void __init q20_gpu_quiet(void)
++{
++	static struct map_desc regs __initdata = {
++		.virtual = Q20_GPU_QUIET_VIRT,
++		.pfn = __phys_to_pfn(Q20_GPU_PHYS),
++		.length = Q20_GPU_MAP,
++		.type = MT_DEVICE,
++	};
++	void __iomem *mm = MSM_MMSS_CLK_CTL_BASE;
++	void __iomem *gpu = (void __iomem *)Q20_GPU_QUIET_VIRT;
++	u32 rc;
++
++	if (!machine_is_bb_classic())
++		return;
++	q20_gpu_handoff.looked = true;
++	q20_gpu_handoff.cc = readl_relaxed(mm + MM_GFX3D_CC);
++	q20_gpu_handoff.gfs = readl_relaxed(mm + MM_GFX3D_GFS_CTL);
++	rc = readl_relaxed(mm + MM_SW_RESET_CORE);
++	if (!(q20_gpu_handoff.cc & CC_BRANCH) || (readl_relaxed(mm + MM_VEC_A) & HALT_A_GFX3D) ||
++	    (q20_gpu_handoff.gfs & (GFS_ENABLE | GFS_CLAMP)) != GFS_ENABLE ||
++	    (rc & RST_CORE_GFX3D)) {
++		pr_info("at the handoff: GFX3D_CC 0x%08x, GFS_CTL 0x%x, SW_RESET_CORE 0x%08x: the GPU is stopped\n",
++			q20_gpu_handoff.cc, q20_gpu_handoff.gfs, rc);
++		return;
++	}
++	q20_gpu_handoff.on = true;
++	/* Its registers answer with the interface clock on and out of reset. */
++	if (!(readl_relaxed(mm + MM_VEC_F) & HALT_F_GFX3D_P) &&
++	    !(readl_relaxed(mm + MM_SW_RESET_AHB) & RST_AHB_GFX3D)) {
++		iotable_init(&regs, 1);
++		q20_gpu_handoff.read = true;
++		q20_gpu_handoff.status0 = readl_relaxed(gpu + A2_RBBM_STATUS);
++		q20_gpu_handoff.status = q20_gpu_handoff.status0;
++		q20_gpu_drain(gpu, 0, Q20_GPU_QUIET_READS);
++		if (q20_gpu_handoff.status != A2_RBBM_STATUS_IDLE) {
++			writel_relaxed(A2_CP_ME_HALT, gpu + A2_CP_ME_CNTL);
++			mb();
++			q20_gpu_handoff.halted = true;
++			q20_gpu_drain(gpu, A2_RBBM_STATUS_WORK, Q20_GPU_QUIET_READS);
++		}
++	}
++	pr_info("at the handoff: GFX3D_CC 0x%08x: the GPU's clock is ON, RBBM_STATUS 0x%08x -> 0x%08x (%s, %u reads)%s\n",
++		q20_gpu_handoff.cc, q20_gpu_handoff.status0, q20_gpu_handoff.status,
++		q20_gpu_handoff_word(), q20_gpu_handoff.reads,
++		q20_gpu_handoff.halted ? "; its command processor was halted" : "");
++}
++
+ /* ---- step: found ---------------------------------------------------------- */
+ 
+ static u32 q20_gpu_found(u32 off)
+@@ -2361,6 +2468,11 @@ static int q20_gpu_proc_show(struct seq_file *m, void *v)
+ 		   q20_gpu_need_uv,
+ 		   q20_gpu_vdd.why[0] ? q20_gpu_vdd.why : "not read (only for 192 and above)",
+ 		   q20_gpu_refusal[0] ? q20_gpu_refusal : "nothing");
++	if (q20_gpu_handoff.looked)
++		seq_printf(m, "handoff: clock=%s GFX3D_CC=0x%08x GFS_CTL=0x%x rbbm_status=0x%08x->0x%08x (%s) reads=%u halted=%d\n",
++			   q20_gpu_handoff.on ? "on" : "off", q20_gpu_handoff.cc, q20_gpu_handoff.gfs,
++			   q20_gpu_handoff.status0, q20_gpu_handoff.status, q20_gpu_handoff_word(),
++			   q20_gpu_handoff.reads, q20_gpu_handoff.halted);
+ 	if (!q->mapped) {
+ 		seq_printf(m, "state: off (q20_gpu=probe|kgsl|manual on the kernel command line)\n");
+ 		return 0;
+diff --git a/arch/arm/mach-msm/board-q20.c b/arch/arm/mach-msm/board-q20.c
+index 79cd7397..afbd08ba 100644
+--- a/arch/arm/mach-msm/board-q20.c
++++ b/arch/arm/mach-msm/board-q20.c
+@@ -68,6 +68,7 @@
+ #include <mach/socinfo.h>
+ #include <mach/mpm.h>
+ #include <mach/q20_breadcrumb.h>
++#include <mach/q20_gpu.h>
+ #include <mach/q20_modem.h>
+ #include "timer.h"
+ 
+@@ -376,6 +377,7 @@ static void __init q20_map_io(void)
+ {
+ 	msm_shared_ram_phys = Q20_SHARED_RAM_PHYS;
+ 	msm_map_msm8960_io(); Q20_A2_MAP_IO();
++	q20_gpu_quiet();
+ 	q20_map_breadcrumb();
+ 	q20_breadcrumb(0x30);
+ #ifdef CONFIG_Q20_BREADCRUMB
+diff --git a/arch/arm/mach-msm/include/mach/q20_gpu.h b/arch/arm/mach-msm/include/mach/q20_gpu.h
+index e638d549..698c9d7c 100644
+--- a/arch/arm/mach-msm/include/mach/q20_gpu.h
++++ b/arch/arm/mach-msm/include/mach/q20_gpu.h
+@@ -9,6 +9,16 @@
+ 
+ struct pt_regs;
+ 
++/*
++ * q20_map_io(): a GPU that BB10 handed over at work finishes, or is halted,
++ * before Linux uses the memory it works in.
++ */
++#ifdef CONFIG_Q20_GPU
++void q20_gpu_quiet(void);
++#else
++static inline void q20_gpu_quiet(void) { }
++#endif
++
+ /*
+  * True when the kernel command line asks for kgsl (q20_gpu=kgsl,
+  * manual-kgsl or a chain with the register step).  Otherwise the kgsl core

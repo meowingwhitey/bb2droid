@@ -720,9 +720,10 @@ current); the empty page-table command kgsl sends before every submission on thi
 pages allocated, zeroed and flushed per allocation without a pool (an allocation trace during
 app start); the bus fraction `io_fraction` (unused without a bus driver).
 
-### GPU busy at the handoff (both Android configurations, not run on a phone yet)
+### GPU busy at the handoff (both Android configurations; the smmu step ran on a phone with Android 11 on 2026-12-24)
 
-BB10 normally stops the GPU's clock before the handoff. Once a phone was handed over with the
+BB10 stops the GPU's clock when it has nothing to draw, but the handoff can come in the middle of a
+frame (3 of 7 recorded starts of one phone). Once a phone was handed over with the
 GPU drawing: `GFX3D_CC 0x80ff08a5` (branch on) in the `found:` line, `FSR 0x4000000a` in context
 0 of the GPU's SMMU (a fault with the access stalled: QNX's driver, like `msm_iommu.c`, makes a
 faulting access wait until `RESUME` is written) and `RBBM_STATUS 0x80050110` instead of the idle
@@ -756,10 +757,27 @@ Lines to look for (`q20: gpu:` in the kernel log):
 `/proc/q20_gpu` has the same in its `smmu:` line (`fsr_found`, `fsr_now`, `faults_cleared`,
 `rbbm_status`, `reset_again`) and the writes in its write list.
 
-**Not known**: whether the terminated access and the second reset bring the GPU back to `0x110`.
-The state came up once in 17 recorded kernel logs and nothing here makes it at will. If the
-"does not get idle" line appears, its register values say what to try next (a soft reset through
+Seen at work once, on 2026-12-24, on a phone with the fork giannoccarol/bb2droid (Android 11, with 0148 and
+0149 in its kernel): `FSR 0x4000000a` in context 0, `cleared and terminated 4 time(s)`, `RBBM_STATUS
+0x80010110 -> 0x00000110 0 ms after a second core reset`, and Android drew with the GPU. Two earlier starts
+of that phone, without the two patches and with the same `FSR`, had ended without a picture. If the "does
+not get idle" line appears, its register values say what to try next (a soft reset through
 `RBBM_SOFT_RESET`, the reset of the GPU's bus port).
+
+**A GPU handed over at work** (patch 0158). Until it stalls, a GPU that BB10 left drawing follows
+commands and page tables in memory Linux has already taken, and the chain above looks at it only after
+8 s. `q20_gpu_quiet()` runs in `q20_map_io()`, before any page has been given out, whatever `q20_gpu=`
+says. With the GPU's domain and core clock on it reads `RBBM_STATUS` until the GPU is idle, at most
+200,000 times. One that does not get there has the micro engine of its command processor halted
+(`CP_ME_CNTL` b28) and is read as many times again, until the pipeline and the memory hub have nothing
+left. A stopped GPU is left alone. Nothing is put into reset and no clock is touched: a master that is
+reset with accesses on their way leaves them open in the fabric, and Qualcomm's `footswitch-8x60.c`
+halts the GPU's port there first, which goes through the RPM. The line is `q20: gpu: at the handoff:
+...`, and `handoff:` in `/proc/q20_gpu`. The loader does its part before the jump: it waits, at most 3 s,
+until the clock has been off for 40 ms (`bb10/loader/README.md`). `gpu-quiet-test.py` runs the function
+against a model of the registers. On one phone with Android 11 it ran in nine recorded starts
+(2026-12-25), each time with the GPU stopped, as the loader's wait means it to be; the wait and the halt
+of a GPU at work have run against the model only.
 
 ### Notification LED (both Android configurations; seen on a phone with `q20_led=on`)
 
@@ -1140,6 +1158,7 @@ None of these needs the phone.
 | `python3 check-android-config.py [--test [--hardened]] [out name]` | a built `kernel.config`/`System.map` has what Android 12L and the Classic's hardware require, the parts that must stay off (eMMC host, PMIC core and charger, download-mode cookie, …) are off, and the test aids are off. Written for `q20_android_defconfig` (the default); `--test` (default `q20_android_test_defconfig`) lists the test aids instead of failing on them |
 | `python3 check-image.py [--android [--test [--hardened]]] [out name]` | static safety check of a built kernel before it goes on a phone: forbidden symbols and addresses are unreferenced, the breadcrumb and RAM-console addresses stay inside their window, the breadcrumb machine code writes nowhere else (emulated), and every sensitive call reachable from the board code is on a reviewed list. No option for `q20_defconfig`, `--android` for `q20_android_defconfig`, `--android --test` for `q20_android_test_defconfig` |
 | `python3 tz-proto-test.py` | the data formats of the TrustZone watchdog pet driver agree with the payload and the loader (`bb10/payload`, `bb10/loader`); needs a host C compiler |
+| `python3 gpu-quiet-test.py` | what `q20_gpu_quiet()` (patch 0158, compiled with the host's cc) reads and writes, against a model of the registers: a stopped GPU, an idle one, one that finishes, one that has to be halted and one that never ends, and that no reset and no clock register is written; needs a host C compiler |
 | `python3 smp-entry-test.py [out dir]` | the second core's entry code of a built Android-configuration kernel (default `out/q20_android_defconfig`), run under the Unicorn emulator (needs the `unicorn` Python package) |
 | `tools/ci/kernel-series.sh` (from the repository root) | the series applies to the base commit and gives the tree recorded in `series.tree`; needs git and, the first time, the network |
 | `initramfs/test/sim-init.py` | the `/init` of the test initramfs, run with the real busybox inside the build image against fake sysfs files; the command is at the top of the file |
@@ -1148,7 +1167,7 @@ None of these needs the phone.
 the series changes, refresh it in the same commit:
 `tools/ci/kernel-series.sh --print > kernel/msm8960/series.tree`.
 
-`tz-proto-test.py` and `smp-entry-test.py` read kernel files that exist only
+`tz-proto-test.py`, `gpu-quiet-test.py` and `smp-entry-test.py` read kernel files that exist only
 in the series; `series_files.py` rebuilds them from `patches/` into
 `out/work/`.
 

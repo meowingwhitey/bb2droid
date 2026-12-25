@@ -1007,6 +1007,14 @@ are in UTC.
 
 ### Fixed
 
+- The GPU that BB10 left drawing (kernel patch 0158 and `bb10/loader`). BB10 stops the GPU's clock when it
+  has nothing to draw, but the handoff can come in the middle of a frame: 3 of 7 recorded starts of one
+  phone. Such a GPU went on following commands and page tables in memory that Linux had already taken, and
+  nothing looked at it for 8 s. Before the jump the loader now waits until the GPU's clock has been off for
+  40 ms, at most 3 s; it reads one register and writes nothing. A GPU that comes over running all the same
+  finishes, or is halted, before Linux gives the first page out. **Both have run on one phone with Android 11
+  (nine recorded starts, 2026-12-25), where the kernel found the GPU stopped each time; not run with 12L yet.
+  The halt has run in host tests only.**
 - Encrypted `/data`: vold's password check holds where it could fail for a moment
   (`android/patches/system_vold-q20-fde-password-check-holds.patch`, the first patch of this
   project for `system/vold`). **Seen on one phone: the fault, three times (2026-12-19 and

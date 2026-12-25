@@ -308,6 +308,13 @@ j 'SHIM JUMP kpss writes: \+0x38=1$' - -- $O
 j 'SHIM JUMP kpss writes:$' - -- $O --no-pet
 j 'SHIM JUMP pc=0x90c05000 cpu=0 .*cpsr=0x6000019f t1=PARKED' - BB2DROID_FAKE_PHYS=device BB2DROID_FAKE_NOFMASK=1 -- $O
 j 'SHIM JUMP blob id=0x12030003' - -- handoff --blob "$work/ow-ring.blob" --pmem-base bfefb000 --park-base bff7b000
+# the GPU before the jump: read only, bounded, never a reason to stay in BB10
+j 'handoff gpu: clock register 0x80ff08a0, running in 0 of [0-9]+ looks, waited ([4-9][0-9]|[1-9][0-9]{2}) ms: it has stopped$' - -- $O
+j 'handoff gpu: clock register 0x80ff08a0, running in [1-9][0-9]* of [0-9]+ looks, waited (3[4-9][0-9]|[4-9][0-9]{2}) ms: it has stopped$' - BB2DROID_FAKE_GPU=300 -- $O
+j 'handoff gpu: clock register 0x80ff08a5, running in ([0-9]+) of \1 looks, waited (2999|3[0-9]{3}) ms: it does NOT stop, going on' - BB2DROID_FAKE_GPU=always -- $O
+j 'handoff gpu: the clock register cannot be mapped, going on without a look$' - BB2DROID_FAKE_GPU=nomap -- $O
+t 0 HANDOFF-DRY-OK 'handoff gpu: .* it has stopped$' - -- --dry $O
+t 0 HANDOFF-CHECK-OK - 'handoff gpu:' BB2DROID_FAKE_GPU=always -- --check $O
 # refusals: nothing masked, nothing written to the word page or the watchdog
 W='SHIM EXIT word page w0=0x57443242 w1=0x11110000 w80=0x51320080 loader: kpss \+0x38=0$'
 R=BB2DROID_FAKE_PMEM_REPORT=1

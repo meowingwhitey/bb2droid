@@ -70,6 +70,8 @@
  *                          it never shows its marker and never comes back either)
  *   BB2DROID_FAKE_T1_BADTT      handoff: CPU1 finds another TTBR0 than expected
  *   BB2DROID_FAKE_RWFAIL=park   only the writable mapping of the park page fails
+ *   BB2DROID_FAKE_GPU           handoff: the GPU's clock runs for so many ms after the loader looks for the first
+ *                          time, "always", or "nomap" (the register cannot be mapped). Default: stopped
  * `handoff` without --dry does not return on the device. Here the model of the section prints
  * "SHIM JUMP ..." lines (what the trampoline would have jumped to and in which state), writes
  * the payload's first stage word and leaves with _exit(0).
@@ -284,6 +286,19 @@ static int fake_is(const char *name, const char *want)
     return value && strcmp(value, want) == 0;
 }
 
+/* The GPU's core clock register (GFX3D_CC). BB2DROID_FAKE_GPU=<ms>: BB10 goes on drawing for that long after the loader
+ * has mapped it, "always": it never stops, "nomap": the register cannot be mapped. Default: the clock is stopped. */
+static uint32_t mmcc_page[PAGE / 4] __attribute__((aligned(PAGE)));
+static uint64_t mmcc_since;
+static void gpu_tick(void)
+{
+    const char *mode = fake("BB2DROID_FAKE_GPU");
+    int on = mode && mmcc_since && (strcmp(mode, "always") == 0 ||
+                                    now_ns() - mmcc_since < strtoull(mode, NULL, 10) * 1000000ull);
+
+    mmcc_page[0x80 / 4] = on ? 0x80ff08a5u : 0x80ff08a0u;
+}
+
 /* BB2DROID_FAKE_CLOCK=stuck: the system clock does not move (a broken time base).
  * BB2DROID_FAKE_MONO_BASE=<ns>: the clock reads <ns> when the process starts (so that a state file with
  * a fixed timer_expiry_clock_ns can be tested). BB2DROID_FAKE_MONO_LATE=<s>: from the second read of
@@ -303,6 +318,7 @@ int shim_clock_gettime(int clock, struct timespec *t)
         ns += strtoull(fake("BB2DROID_FAKE_MONO_LATE"), NULL, 10) * 1000000000ull;
     if (fake_is("BB2DROID_FAKE_CLOCK", "stuck"))
         ns = 5000000000ull;
+    gpu_tick();
     t->tv_sec = (time_t)(ns / 1000000000ull);
     t->tv_nsec = (long)(ns % 1000000000ull);
     return 0;
@@ -608,6 +624,11 @@ void *shim_mmap64(void *address, size_t length, int prot, int flags, int fd, off
     }
     if (pa == 0xBFFFB000u && length <= PAGE)
         return ring_page;
+    if (pa == 0x04000000u && length <= PAGE && !fake_is("BB2DROID_FAKE_GPU", "nomap")) {
+        mmcc_since = now_ns();
+        gpu_tick();
+        return mmcc_page;
+    }
     if (pa == TMR_PA && length <= PAGE)
         return timer_page;
     if (pa == PROC_PA && length <= sizeof(proc_l1))
