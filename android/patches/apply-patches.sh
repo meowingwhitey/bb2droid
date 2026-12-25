@@ -58,8 +58,13 @@ while IFS='|' read -r grade path action repo commit title; do
             [ -f "$file" ] || { echo "   patch file missing: $file" >&2; fail=1; continue; }
             rev=""; msg="$title"
             if [ "$action" = unpatch ]; then rev="-R"; msg="Revert \"$title\""; fi
-            if git -C "$dir" rev-parse -q --verify refs/tags/q20-base >/dev/null \
-               && git -C "$dir" log --format=%s q20-base..HEAD | grep -q -x -F "$msg"; then
+            # The log is read to its end first. In a pipe grep -q ends at its match, git then writes
+            # into a closed pipe, and with pipefail a patch that is there counted as one that is not.
+            subjects=""
+            if git -C "$dir" rev-parse -q --verify refs/tags/q20-base >/dev/null; then
+                subjects=$(git -C "$dir" log --format=%s q20-base..HEAD)
+            fi
+            if grep -q -x -F -e "$msg" <<< "$subjects"; then
                 echo "   already applied"; continue
             fi
             if ! git -C "$dir" apply --check $rev "$file"; then

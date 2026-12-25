@@ -1007,6 +1007,9 @@ are in UTC.
 
 ### Fixed
 
+- `android/patches/apply-patches.sh`: on a busy computer it could report a patch that is there as one that
+  does not apply, and end with an error. It looked for the subject with `grep -q` at the end of a pipe, which
+  ends at its match while `git log` is still writing.
 - Encrypted `/data`: vold's password check holds where it could fail for a moment
   (`android/patches/system_vold-q20-fde-password-check-holds.patch`, the first patch of this
   project for `system/vold`). **Seen on one phone: the fault, three times (2026-12-19 and

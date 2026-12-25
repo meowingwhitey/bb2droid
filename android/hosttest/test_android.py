@@ -3172,6 +3172,38 @@ class BluetoothAddress(unittest.TestCase):
             self.assertIn('no %s/data' % root, log, shell)
 
 
+class ApplyPatches(unittest.TestCase):
+    """android/patches/apply-patches.sh, with a list of its own, against a project of a source tree."""
+
+    def test_a_patch_that_is_there_is_seen_however_slow_git_is(self):
+        """The commit looked for is the newest, and git writes the older ones a moment later, as on a busy computer."""
+        root = scratch('patched-tree')
+        project = os.path.join(root, 'project')
+        os.makedirs(project)
+
+        def git(*words):
+            subprocess.run(('git', '-C', project, '-c', 'user.name=test', '-c', 'user.email=test@localhost') + words, check=True)
+        git('init', '-q')
+        for number, subject in enumerate(('Base', 'An older change', 'The newest change')):
+            write(os.path.join(project, 'file'), '%d\n' % number)
+            git('add', 'file')
+            git('commit', '-q', '-m', subject)
+            if not number:
+                git('tag', 'q20-base')
+        # The script takes the list and the patches from its own folder. The patch itself is not opened when it is there.
+        script = write(os.path.join(root, 'patches', 'apply-patches.sh'), '')
+        shutil.copyfile(os.path.join(ANDROID, 'patches', 'apply-patches.sh'), script)
+        write(os.path.join(root, 'patches', 'newest.patch'), 'not a patch\n')
+        write(os.path.join(root, 'patches', 'series.txt'), 'required | project | patch | (own) | newest.patch | The newest change\n')
+        tool(os.path.join(root, 'bin'), 'git', 'case " $* " in *" log "*) ;; *) exec %s "$@" ;; esac\n'
+             '%s "$@" | { IFS= read -r line; echo "$line"; sleep 0.3; cat; }\n' % ((shutil.which('git'),) * 2))
+        done = subprocess.run(['bash', script, root, '--dry-run'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              env=dict(os.environ, PATH=root + '/bin:' + os.environ['PATH']))
+        output = done.stdout.decode('utf-8', 'replace')
+        self.assertEqual(done.returncode, 0, output)
+        self.assertIn('already applied', output)
+
+
 class InstallDeviceTree(unittest.TestCase):
     """android/install-device-tree.sh --tree-only against a fake source tree: Q20_FIRMWARE_IN_IMAGE decides whether
     the Wi-Fi and Bluetooth files are staged."""
