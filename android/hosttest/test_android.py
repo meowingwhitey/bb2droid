@@ -44,6 +44,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -3104,7 +3105,8 @@ class BluetoothAddress(unittest.TestCase):
         tool(os.path.join(root, 'bin'), 'getprop', 'sed -n "s/^$1=//p" %s/props 2>/dev/null\n' % root)
         tool(os.path.join(root, 'bin'), 'log', 'shift 4; echo "$*" >> %s/log\n' % root)
         local_copy(BT_ADDR_SH, root, {'/data/vendor/bluetooth': root + '/data',
-                                      'PATH=/vendor/bin:/vendor/xbin': 'PATH=%s/bin:%s' % (root, os.environ['PATH'])},
+                                      'PATH=/vendor/bin:/vendor/xbin':
+                                      'PATH=' + shlex.quote('%s/bin:%s' % (root, os.environ['PATH']))},
                    os.path.join(root, 'q20-bt-addr.sh'))
         return root
 
