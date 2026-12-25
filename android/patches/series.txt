@@ -186,6 +186,11 @@ required | hardware/qcom-caf/msm8960/audio | patch | (own) | hardware_qcom-caf_m
 # index, so the call volume never changed. Only with ro.vendor.q20.audio.voice=true. No upstream
 # commit; written for this project.
 required | hardware/qcom-caf/msm8960/audio | patch | (own) | hardware_qcom-caf_msm8960_audio-q20-voice-call-codec-volume.patch | hal: msm8960: call volume as the codec's digital gain
+# The fourth patch: all microphones of audio_platform_info.xml have the mixer path of the one that
+# works, but the HAL took that path down and up again whenever the speaker started during a
+# recording or an echo canceller was attached to it, and the recording got a hole. A capture whose
+# path stays the same is now left alone. No upstream commit; written for this project.
+required | hardware/qcom-caf/msm8960/audio | patch | (own) | hardware_qcom-caf_msm8960_audio-q20-same-microphone-path.patch | hal: msm8960: a recording goes on when only the microphone's name changes
 
 # Encryption of user data (docs/data-encryption.md). vold's password check (cryptfs.cpp) answers
 # every failure that is not a wrong password with -1, which the password prompt shows as

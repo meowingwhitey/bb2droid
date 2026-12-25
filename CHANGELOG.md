@@ -1007,6 +1007,12 @@ are in UTC.
 
 ### Fixed
 
+- A recording no longer gets a hole when the speaker starts (`dev` images, the fourth patch to the CAF
+  audio HAL). The HAL took the microphone's path down and put it up again when a sound started during a
+  recording or an echo canceller was attached to it, although all microphones of `audio_platform_info.xml`
+  have the same path. That is every call over the network. **Seen on one phone with Android 11, which builds
+  the same commit of this HAL (2026-12-25): a hole of 32 ms in 5 of 6 recordings before, in none of 3 after;
+  not run with 12L yet.**
 - Encrypted `/data`: vold's password check holds where it could fail for a moment
   (`android/patches/system_vold-q20-fde-password-check-holds.patch`, the first patch of this
   project for `system/vold`). **Seen on one phone: the fault, three times (2026-12-19 and

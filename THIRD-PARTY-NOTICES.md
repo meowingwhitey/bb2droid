@@ -512,12 +512,15 @@ It remains under its original licence.
   `android/patches/hardware_qcom-caf_msm8960_audio-q20-voice-call-property.patch`, also written for
   this project: the same refusals at run time unless the vendor property
   `ro.vendor.q20.audio.voice` is `true` (the device tree sets it for `dev` images only), and voice
-  PCM periods the msm8960 kernel accepts. The device tree no longer sets the build switch. The
+  PCM periods the msm8960 kernel accepts. The device tree no longer sets the build switch.
+  `android/patches/hardware_qcom-caf_msm8960_audio-q20-same-microphone-path.patch`, also written
+  for this project, leaves a recording alone when only the name of its microphone changes. The
   patched HAL, `audio.primary.msm8960`, plays to the speaker in `dev` images.
 - **Upstream:** <https://github.com/followmsi/android_hardware_qcom_audio>, branch
   `lineage-19.1-caf-msm8960` (commit `7d62e7d4ccbd600b09210c51bd2ab44853b484de`; C4).
 - **Licence:** `Apache-2.0`, <https://www.apache.org/licenses/LICENSE-2.0>, per the headers of
-  the source files the patches change (`hal/voice.c`, `hal/voice.h`, `hal/msm8960/platform.c`);
+  the source files the patches change (`hal/voice.c`, `hal/voice.h`, `hal/audio_hw.c`,
+  `hal/msm8960/platform.c`);
   `hal/Android.mk` has no header. The project has no top-level licence file (C4).
 - **Required notice** (the headers of the changed files):
 
@@ -526,9 +529,9 @@ It remains under its original licence.
   >
   > Copyright (C) 2013 The Android Open Source Project
 
-  (`hal/voice.c` and `hal/voice.h` say 2013-2014 for The Linux Foundation.) The patches keep the
-  headers unchanged.
-- **Modified by bb2droid:** yes, by those two patches.
+  (`hal/voice.c` and `hal/voice.h` say 2013-2014 for The Linux Foundation, `hal/audio_hw.c`
+  2013-2016.) The patches keep the headers unchanged.
+- **Modified by bb2droid:** yes, by the patches of `android/patches/series.txt`.
 - **Where it ends up:** patch file in this repository; the patched HAL
   (`/vendor/lib/hw/audio.primary.msm8960.so`) is in `dev` images only; `standard` images carry
   AOSP's stub HAL instead.

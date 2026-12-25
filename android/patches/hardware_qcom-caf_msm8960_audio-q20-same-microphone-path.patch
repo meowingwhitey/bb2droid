@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lorenzo Giannoccaro <93546162+giannoccarol@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 12:19:08 +0100
+Subject: [PATCH] hal: msm8960: a recording goes on when only the microphone's
+ name changes
+
+select_devices() picks the sound device of a capture again when the
+speaker starts, or when an echo canceller is attached: the "handset" and
+the "speaker" microphone are two devices. Where audio_platform_info.xml
+gives both the same mixer path, it took the path down and up again for
+nothing, and the recording got a hole.
+
+A capture now keeps the device it has when the other one has the same
+path.
+---
+ hal/audio_hw.c | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/hal/audio_hw.c b/hal/audio_hw.c
+index 7262017..20b4ed8 100644
+--- a/hal/audio_hw.c
++++ b/hal/audio_hw.c
+@@ -907,6 +907,25 @@ int select_devices(struct audio_device *adev, audio_usecase_t uc_id)
+         return 0;
+     }
+ 
++    /*
++     * The microphone that is recording already, under another name:
++     * audio_platform_info.xml gives both sound devices the same mixer path.
++     * Taking that path down and up again would only cut a hole into the
++     * recording. It happened when the speaker started after the microphone
++     * (calls over the network) and when an echo canceller was attached to a
++     * running recording. The use case keeps the device it has enabled.
++     */
++    if (usecase->type == PCM_CAPTURE &&
++        usecase->in_snd_device != SND_DEVICE_NONE &&
++        in_snd_device != SND_DEVICE_NONE &&
++        strcmp(platform_get_snd_device_name(usecase->in_snd_device),
++               platform_get_snd_device_name(in_snd_device)) == 0) {
++        ALOGV("%s: in_snd_device(%d) has the path of the one in use (%d: %s)",
++              __func__, in_snd_device, usecase->in_snd_device,
++              platform_get_snd_device_name(in_snd_device));
++        return 0;
++    }
++
+     ALOGD("%s: out_snd_device(%d: %s) in_snd_device(%d: %s)", __func__,
+           out_snd_device, platform_get_snd_device_name(out_snd_device),
+           in_snd_device,  platform_get_snd_device_name(in_snd_device));

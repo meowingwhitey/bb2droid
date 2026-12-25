@@ -72,6 +72,7 @@ VOICE_GATE = 'ifeq ($(or $(BB2DROID_FLAVOUR),dev),dev)'
 PATCH = 'hardware_qcom-caf_msm8960_audio-q20-voice-call-switch.patch'
 PROPERTY_PATCH = 'hardware_qcom-caf_msm8960_audio-q20-voice-call-property.patch'
 VOLUME_PATCH = 'hardware_qcom-caf_msm8960_audio-q20-voice-call-codec-volume.patch'
+MICROPHONE_PATCH = 'hardware_qcom-caf_msm8960_audio-q20-same-microphone-path.patch'
 VOICE_PROP = os.path.join(AUDIO, 'voice.prop')
 
 # The highest value a path may set; every other gain stays at its lowest. Microphone gains: decimator
@@ -785,7 +786,7 @@ class Build(unittest.TestCase):
     def test_patch_in_the_series(self):
         series = [line.split('|') for line in code_lines(text(ROOT, 'android', 'patches', 'series.txt'))]
         entries = [[field.strip() for field in line] for line in series if line[1].strip() == 'hardware/qcom-caf/msm8960/audio']
-        self.assertEqual(len(entries), 3)
+        self.assertEqual(len(entries), 4)
         grade, _, action, _, name, subject = entries[0]
         self.assertEqual((grade, action, name), ('required', 'patch', PATCH))
         patch = text(ROOT, 'android', 'patches', PATCH)
@@ -820,6 +821,15 @@ class Build(unittest.TestCase):
             self.assertIn('+        name = "%s";\n' % control, patch)
         self.assertIn('+    q20_set_call_codec_gain(adev, 100 - volume);\n', patch)
         self.assertIn('+    if (adev->mode == AUDIO_MODE_IN_CALL)\n+        voice_set_volume(adev, adev->voice.volume);\n', patch)
+        self.assertNotIn('Signed-off-by:', patch)
+        # A running capture keeps its device when the new one has the same mixer path, and only a capture.
+        grade, _, action, _, name, subject = entries[3]
+        self.assertEqual((grade, action, name), ('required', 'patch', MICROPHONE_PATCH))
+        patch = text(ROOT, 'android', 'patches', MICROPHONE_PATCH)
+        header = patch.split('\n\n', 1)[0].replace('\n ', ' ')
+        self.assertIn('Subject: [PATCH] %s\n' % subject, header + '\n')
+        self.assertIn('+    if (usecase->type == PCM_CAPTURE &&\n+        usecase->in_snd_device != SND_DEVICE_NONE &&\n', patch)
+        self.assertIn('+        strcmp(platform_get_snd_device_name(usecase->in_snd_device),\n', patch)
         self.assertNotIn('Signed-off-by:', patch)
 
 
